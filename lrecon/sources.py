@@ -272,6 +272,35 @@ async def enum_anubis(client, domain: str) -> set:
         return _source_failed("anubis", domain, _exc_detail(e))
 
 
+async def enum_hackertarget(client, domain: str) -> set:
+    """HackerTarget hostsearch — keyless passive DNS (CSV `host,ip` lines).
+
+    Free and no key, but the free tier caps at ~50 lookups/day: over the cap it
+    answers 200 with the body `API count exceeded - Increase Quota with Membership`,
+    which must read as a blocked source, not a domain with no hosts. Its error and
+    notice bodies are a single plain-text line with no comma, whereas every real
+    answer is `host,ip` CSV — so "no line has a comma" is the blocked/empty signal
+    (and avoids misreading a subdomain like `error.x` as an error marker).
+    """
+    try:
+        r = await client.get("https://api.hackertarget.com/hostsearch/",
+                             params={"q": domain}, timeout=30, follow_redirects=True)
+        if r.status_code != 200:
+            return _source_failed("hackertarget", domain, f"HTTP {r.status_code}")
+        text = (r.text or "").strip()
+        rows = [ln for ln in text.splitlines() if "," in ln]
+        if not rows:
+            return _source_failed("hackertarget", domain, text[:80] or "empty response")
+        out = SourceSet()
+        for line in rows:
+            host = line.split(",", 1)[0].strip().lower().lstrip("*.")
+            if host and name_in_scope(host, domain):
+                out.add(host)
+        return out
+    except Exception as e:
+        return _source_failed("hackertarget", domain, _exc_detail(e))
+
+
 # The archive rate-limits hard and its CDX endpoint drops connections under
 # load. Same treatment as crt.sh: retry the transient statuses rather than
 # losing the source for the whole run on one bad response.
@@ -431,6 +460,7 @@ async def passive_enum(client, domains, keys, no_pd: bool = False) -> tuple[dict
             ("certspotter", enum_certspotter(client, d)),
             ("otx",         enum_otx(client, d, keys.get("otx"))),
             ("anubis",      enum_anubis(client, d)),
+            ("hackertarget", enum_hackertarget(client, d)),
             ("wayback",     enum_wayback(client, d)),
             ("subfinder",   enum_subfinder(d)),
         ]

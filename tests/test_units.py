@@ -103,6 +103,21 @@ def test_host_asn_orgs_falls_back_to_scalar_when_maps_empty():
     assert report.host_asn_orgs(Host("b.target.example")) == "—"   # nothing known
 
 
+def test_host_abuse_contacts_groups_shared_contacts_and_skips_blanks():
+    # Abuse contacts are per-netblock, so hosts on the same network share one —
+    # collapse to a map of email -> the ASN/Org label(s) it covers.
+    h1 = Host("a.target.example", asn="AS15169", org="Google LLC", abuse="abuse@net.example")
+    h2 = Host("b.target.example", asn="AS15169", org="Google LLC", abuse="abuse@net.example")
+    h3 = Host("c.target.example", asn="AS13335", org="Cloudflare")          # no abuse
+    wc = Host("*.target.example", abuse="ignored@wild.example", wildcard=True)
+    out = report.host_abuse_contacts([h1, h2, h3, wc])
+    assert out == {"abuse@net.example": {"AS15169 Google LLC"}}             # deduped, wildcard skipped
+
+
+def test_host_abuse_contacts_empty_without_any_contacts():
+    assert report.host_abuse_contacts([Host("a.target.example", asn="AS1", org="X")]) == {}
+
+
 def test_non_web_ports_filters_out_web_ports():
     assert non_web_ports([80, 443, 8080]) == []
     assert non_web_ports([80, 22, 3389, 443]) == [22, 3389]
@@ -127,6 +142,79 @@ async def test_enrich_ipinfo_omits_token_param_when_keyless():
     client = type("C", (), {"get": staticmethod(fake_get)})()
     out = await enrich.enrich_ipinfo(client, "8.8.8.8", None)
     assert out["org"] == "AS15169 Google LLC"
+
+
+async def test_asn_cymru_parses_origin_and_as_name_keyless(monkeypatch):
+    # IPinfo's free tier often omits org/asn; Team Cymru's DNS zone fills it
+    # with no key and no HTTP rate limit. origin TXT -> ASN/prefix/country,
+    # AS<n> TXT -> the AS name (last | field).
+    answers = {
+        ("8.8.8.8.origin.asn.cymru.com", "TXT"):
+            [_FakeTXTRecord("15169 | 8.8.8.0/24 | US | arin | 1992-12-01")],
+        ("AS15169.asn.cymru.com", "TXT"):
+            [_FakeTXTRecord("15169 | US | arin | 2000-03-30 | GOOGLE, US")],
+    }
+    monkeypatch.setattr(sources, "get_resolver", lambda ns: _FakeDNSResolver(answers))
+    out = await enrich.asn_cymru("8.8.8.8", None)
+    assert out["asn"] == "AS15169"
+    assert out["org"] == "GOOGLE, US"
+    assert out["country"] == "US"
+    # The synthesized "AS#### Name" string feeds apply_ipinfo unchanged.
+    h = Host("a.target.example")
+    enrich.apply_ipinfo(h, {"org": f"{out['asn']} {out['org']}"}, "8.8.8.8")
+    assert h.ip_asn == {"8.8.8.8": "AS15169"}
+    assert h.ip_org == {"8.8.8.8": "GOOGLE, US"}
+
+
+async def test_asn_cymru_takes_first_asn_when_several_and_tolerates_missing_name(monkeypatch):
+    # A prefix announced by several ASes lists them space-separated in field 0;
+    # take the first. A missing AS-name TXT leaves org None, not an error.
+    answers = {
+        ("1.1.1.1.origin.asn.cymru.com", "TXT"):
+            [_FakeTXTRecord("13335 1234 | 1.1.1.0/24 | US | arin | 2010-01-01")],
+    }
+    monkeypatch.setattr(sources, "get_resolver", lambda ns: _FakeDNSResolver(answers))
+    out = await enrich.asn_cymru("1.1.1.1", None)
+    assert out["asn"] == "AS13335"
+    assert out["org"] is None
+
+
+async def test_asn_cymru_returns_empty_on_nxdomain(monkeypatch):
+    monkeypatch.setattr(sources, "get_resolver", lambda ns: _FakeDNSResolver({}))
+    assert await enrich.asn_cymru("203.0.113.9", None) == {}
+
+
+async def test_rdap_ip_parses_org_and_abuse_contact_keyless():
+    data = {
+        "name": "GOOGLE-NET",
+        "entities": [
+            {"roles": ["registrant"],
+             "vcardArray": ["vcard", [["version", {}, "text", "4.0"],
+                                      ["fn", {}, "text", "Google LLC"]]],
+             "entities": [
+                 {"roles": ["abuse"],
+                  "vcardArray": ["vcard", [["fn", {}, "text", "Abuse"],
+                                           ["email", {}, "text", "abuse@google.example"]]]}]},
+        ],
+    }
+    client = _FakeEnumClient({"rdap.org/ip/": _FakeResp(200, data)})
+    out = await enrich.rdap_ip(client, "8.8.8.8")
+    assert out["org"] == "Google LLC"
+    assert out["abuse"] == "abuse@google.example"
+    assert out["net_name"] == "GOOGLE-NET"
+
+
+async def test_rdap_ip_falls_back_to_net_name_and_drops_empties():
+    data = {"name": "SOME-NETBLOCK", "entities": []}
+    client = _FakeEnumClient({"rdap.org/ip/": _FakeResp(200, data)})
+    out = await enrich.rdap_ip(client, "203.0.113.5")
+    assert out["org"] == "SOME-NETBLOCK"          # no entity org -> net name
+    assert "abuse" not in out                      # empty fields are dropped
+
+
+async def test_rdap_ip_returns_empty_on_non_200():
+    client = _FakeEnumClient({"rdap.org/ip/": _FakeResp(404, None)})
+    assert await enrich.rdap_ip(client, "203.0.113.5") == {}
 
 
 async def test_enrich_ipinfo_includes_token_param_when_configured():
@@ -535,6 +623,34 @@ async def test_every_passive_source_enforces_the_label_boundary():
     certspotter = await sources.enum_certspotter(_FakeEnumClient(
         {"certspotter.com": _FakeResp(200, [{"dns_names": [real, lookalike]}])}), "example.com")
     assert certspotter == {real}
+
+    hackertarget = await sources.enum_hackertarget(_FakeEnumClient(
+        {"hackertarget.com": _FakeRespText(200, f"{real},1.2.3.4\n{lookalike},5.6.7.8")}),
+        "example.com")
+    assert hackertarget == {real}
+
+
+async def test_enum_hackertarget_parses_csv_host_ip_lines():
+    body = "www.target.example,1.2.3.4\napi.target.example,5.6.7.8\ntarget.example,9.9.9.9"
+    out = await sources.enum_hackertarget(_FakeEnumClient(
+        {"api.hackertarget.com": _FakeRespText(200, body)}), "target.example")
+    assert out == {"www.target.example", "api.target.example", "target.example"}
+    assert not out.failed
+
+
+async def test_enum_hackertarget_quota_exceeded_is_failed_not_empty():
+    # The free tier answers 200 with this body over the daily cap — it must read
+    # as a blocked source, not "this domain has no hosts".
+    out = await sources.enum_hackertarget(_FakeEnumClient(
+        {"api.hackertarget.com": _FakeRespText(
+            200, "API count exceeded - Increase Quota with Membership")}), "target.example")
+    assert out == set() and out.failed and "exceeded" in out.detail.lower()
+
+
+async def test_enum_hackertarget_error_body_is_failed():
+    out = await sources.enum_hackertarget(_FakeEnumClient(
+        {"api.hackertarget.com": _FakeRespText(200, "error no records found")}), "target.example")
+    assert out == set() and out.failed
 
 
 async def test_passive_enum_filter_also_rejects_lookalikes(monkeypatch):
@@ -3492,10 +3608,12 @@ async def test_run_dorks_single_backend_behaves_like_the_old_loop(monkeypatch):
 def test_configured_dork_providers_lists_every_ready_backend_in_order():
     vertex = {"access_token": "t", "project": "p", "engine": "e"}
     keys = {"google_cse": "k", "google_cse_cx": "cx", "brave": "b", "vertex": vertex}
-    assert dorking.configured_dork_providers(keys) == ["google", "brave", "vertex"]
+    # ddg is keyless, so it is always present as the last (fallback) backend.
+    assert dorking.configured_dork_providers(keys) == ["google", "brave", "vertex", "ddg"]
     assert dorking.configured_dork_providers({"brave": "b", "vertex": vertex}) \
-        == ["brave", "vertex"]
-    assert dorking.configured_dork_providers({}) == []
+        == ["brave", "vertex", "ddg"]
+    # No search key at all still yields the keyless DuckDuckGo fallback.
+    assert dorking.configured_dork_providers({}) == ["ddg"]
 
 
 def test_configured_dork_providers_explicit_choice_never_falls_back():
@@ -3514,7 +3632,8 @@ def test_select_dork_provider_auto_prefers_google_then_brave_then_vertex():
     assert dorking.select_dork_provider(both) == "google"
     assert dorking.select_dork_provider({"brave": "b", "vertex": vertex}) == "brave"
     assert dorking.select_dork_provider({"vertex": vertex}) == "vertex"
-    assert dorking.select_dork_provider({}) is None
+    # No keyed backend: the keyless ddg fallback is selected, never None.
+    assert dorking.select_dork_provider({}) == "ddg"
 
 
 def test_select_dork_provider_explicit_only_when_configured():
@@ -3637,6 +3756,52 @@ async def test_vertex_dork_stops_on_403():
     assert terminal is True
 
 
+def test_parse_ddg_response_unwraps_redirects_and_drops_ddg_links():
+    html = (
+        '<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ftarget.example%2Fadmin&rut=x">Admin</a>'
+        '<a href="https://sub.target.example/login">Login</a>'
+        '<a href="/l/?uddg=https%3A%2F%2Fother.example%2Fz">Off</a>'      # kept here, scoped later
+        '<a href="https://duckduckgo.com/about">DDG nav</a>'              # dropped: ddg host
+        '<a href="/settings">pref</a>'                                   # dropped: not a result URL
+        '<a href="https://target.example/admin">dupe</a>')               # dedup vs first
+    out = dorking._parse_ddg_response(html)
+    links = [h["link"] for h in out]
+    assert "https://target.example/admin" in links
+    assert "https://sub.target.example/login" in links
+    assert "https://other.example/z" in links                            # unwrapped, scope is a later step
+    assert all("duckduckgo.com" not in l for l in links)
+    assert links.count("https://target.example/admin") == 1              # deduped
+
+
+async def test_ddg_dork_scopes_tags_and_posts_site_query():
+    calls = []
+
+    async def fake_post(url, data=None, headers=None, timeout=None, follow_redirects=None):
+        calls.append({"url": url, "data": data})
+        return _FakeRespText(200,
+            '<a href="https://target.example/admin">a</a>'
+            '<a href="https://other.example/x">b</a>')                    # off-scope, must drop
+    client = type("C", (), {"post": staticmethod(fake_post)})()
+    limiter = enrich.RateLimiter(per_second=1000)
+    out, terminal = await dorking.ddg_dork(client, "target.example", limiter)
+    assert len(calls) == len(dorking.DORK_TEMPLATES)
+    assert all(c["url"].startswith("https://lite.duckduckgo.com/") for c in calls)
+    assert all(c["data"]["q"].startswith("site:target.example ") for c in calls)
+    assert len(out) == 1 and out[0]["link"] == "https://target.example/admin"
+    assert out[0]["category"] == dorking.DORK_TEMPLATES[0][0]
+    assert terminal is False
+
+
+async def test_ddg_dork_rate_limit_is_terminal():
+    for code in (202, 429, 403):
+        async def fake_post(url, data=None, headers=None, timeout=None, follow_redirects=None):
+            return _FakeRespText(code, "")
+        client = type("C", (), {"post": staticmethod(fake_post)})()
+        limiter = enrich.RateLimiter(per_second=1000)
+        out, terminal = await dorking.ddg_dork(client, "target.example", limiter)
+        assert out == [] and terminal is True
+
+
 async def test_dork_domain_dispatches_by_provider(monkeypatch):
     seen = {}
 
@@ -3647,6 +3812,14 @@ async def test_dork_domain_dispatches_by_provider(monkeypatch):
     keys = {"brave": "bk"}
     out, terminal = await dorking.dork_domain(None, "target.example", "brave", keys, None)
     assert seen["brave"] == ("target.example", "bk")
+    assert out and terminal is False
+
+    async def fake_ddg(client, domain, limiter):
+        seen["ddg"] = domain
+        return [{"link": "https://target.example/k", "category": "c", "severity": "low"}], False
+    monkeypatch.setattr(dorking, "ddg_dork", fake_ddg)
+    out, terminal = await dorking.dork_domain(None, "target.example", "ddg", {}, None)
+    assert seen["ddg"] == "target.example"            # keyless: dispatched with no keys
     assert out and terminal is False
 
 
@@ -5796,6 +5969,7 @@ async def test_passive_enum_separates_failed_sources_from_empty_ones(monkeypatch
     monkeypatch.setattr(sources, "enum_certspotter", ok)
     monkeypatch.setattr(sources, "enum_otx", blocked)
     monkeypatch.setattr(sources, "enum_anubis", empty)
+    monkeypatch.setattr(sources, "enum_hackertarget", empty)
     monkeypatch.setattr(sources, "enum_wayback", empty)
     monkeypatch.setattr(sources, "enum_subfinder", lambda d: asyncio.sleep(0, result=set()))
     monkeypatch.setattr(sources, "enum_crtsh_best",

@@ -527,14 +527,33 @@ async def run(domains, args, keys) -> list:
                         # Keyless ipinfo: overlap the per-IP GET with the ports fetch.
                         ports_data, info = await asyncio.gather(
                             ports_coro, enrich_ipinfo(client, ip, ipinfo_token))
-                return ip, ports_data, info
+                    # Keyless ASN/org fallback: IPinfo's free tier often omits
+                    # org/asn, so fill from Team Cymru's DNS zone (synthesizing
+                    # the "AS#### Name" string apply_ipinfo already parses), then
+                    # RDAP for any remaining org plus an abuse contact. Only when
+                    # IPinfo gave nothing — key-holders incur no extra lookups.
+                    abuse = None
+                    if not (info or {}).get("org"):
+                        info = dict(info or {})
+                        cy = await asn_cymru(ip, ns)
+                        if cy.get("asn"):
+                            info["org"] = f"{cy['asn']} {cy.get('org') or ''}".strip()
+                            info.setdefault("country", cy.get("country"))
+                        rd = await rdap_ip(client, ip)
+                        if rd:
+                            if not info.get("org") and rd.get("org"):
+                                info["org"] = rd["org"]
+                            abuse = rd.get("abuse")
+                return ip, ports_data, info, abuse
             results = await _gather_with_progress(
                 (enrich_ip(ip) for ip in unique_ips),
                 f"enriching {len(unique_ips)} unique IPs ({', '.join(layers)})", use_prog)
-            for ip, ports_data, info in results:
+            for ip, ports_data, info, abuse in results:
                 for h in ip_to_hosts[ip]:
                     apply_ports(h, ports_data, ports_src)
                     apply_ipinfo(h, info, ip)
+                    if abuse and not h.abuse:
+                        h.abuse = abuse
 
         # ---- Phase 4: active probe / port scan / favicon ----
         certs = []

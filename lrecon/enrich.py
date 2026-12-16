@@ -107,6 +107,96 @@ async def enrich_internetdb(client, ip) -> dict:
     return await cached("internetdb", ip, _fetch)
 
 
+async def asn_cymru(ip, resolver_ns) -> dict:
+    """Keyless IP -> ASN / AS-name / prefix via Team Cymru's DNS zone — no HTTP,
+    no rate limit, authoritative. `{asn:"AS###", org, prefix, country}` or {}.
+
+    IPv4 queries `<reversed octets>.origin.asn.cymru.com`, IPv6 the nibble form
+    under origin6; the TXT answer is `ASN | prefix | country | registry | date`
+    (ASN unprefixed, sometimes several). A second TXT at `AS<n>.asn.cymru.com`
+    gives the AS name (its last `|` field)."""
+    from .sources import get_resolver, _HAVE_DNS
+    if not _HAVE_DNS:
+        return {}
+    try:
+        ipa = ipaddress.ip_address(ip)
+    except ValueError:
+        return {}
+    if ipa.version == 4:
+        rev = ".".join(reversed(ip.split("."))) + ".origin.asn.cymru.com"
+    else:
+        nibbles = ipa.exploded.replace(":", "")
+        rev = ".".join(reversed(nibbles)) + ".origin6.asn.cymru.com"
+
+    async def _fetch():
+        res = get_resolver(resolver_ns)
+
+        def _txt(ans):
+            return "".join(s.decode(errors="ignore") for s in ans[0].strings)
+
+        try:
+            fields = [f.strip() for f in _txt(await res.resolve(rev, "TXT")).split("|")]
+        except Exception:
+            return {}
+        if not fields or not fields[0]:
+            return {}
+        asn_num = fields[0].split()[0]                      # first ASN if several
+        out = {"asn": f"AS{asn_num}",
+               "prefix": fields[1] if len(fields) > 1 else None,
+               "country": fields[2] if len(fields) > 2 else None, "org": None}
+        try:
+            nfields = [f.strip() for f in
+                       _txt(await res.resolve(f"AS{asn_num}.asn.cymru.com", "TXT")).split("|")]
+            if nfields and nfields[-1]:
+                out["org"] = nfields[-1]                     # e.g. "GOOGLE, US"
+        except Exception:
+            pass
+        return out
+    return await cached("cymru", ip, _fetch)
+
+
+async def rdap_ip(client, ip) -> dict:
+    """Keyless IP RDAP (via the rdap.org bootstrap redirector to the authoritative
+    RIR): `{net_name, org, abuse}` of whatever is present, else {}. Standards-
+    based; adds an abuse contact IPinfo/Cymru don't carry."""
+    async def _fetch():
+        try:
+            r = await client.get(f"https://rdap.org/ip/{ip}", timeout=20,
+                                 follow_redirects=True)
+            if r.status_code != 200:
+                return {}
+            data = r.json()
+        except Exception:
+            return {}
+
+        def _vcard(entity, field):
+            arr = entity.get("vcardArray")
+            if not isinstance(arr, list) or len(arr) < 2:
+                return None
+            for item in arr[1]:
+                if isinstance(item, list) and item and item[0] == field and len(item) > 3:
+                    return item[3]
+            return None
+
+        out = {"net_name": data.get("name"), "org": None, "abuse": None}
+
+        def _walk(entities):
+            for e in entities or []:
+                if not isinstance(e, dict):
+                    continue
+                roles = e.get("roles") or []
+                if out["org"] is None and any(r in roles for r in
+                                              ("registrant", "owner", "administrative")):
+                    out["org"] = _vcard(e, "fn")
+                if out["abuse"] is None and "abuse" in roles:
+                    out["abuse"] = _vcard(e, "email")
+                _walk(e.get("entities"))
+        _walk(data.get("entities"))
+        out["org"] = out["org"] or out["net_name"]
+        return {k: v for k, v in out.items() if v}
+    return await cached("rdap_ip", ip, _fetch)
+
+
 def apply_ipinfo(h: Host, data: dict, ip: str | None = None) -> None:
     if not data:
         return
