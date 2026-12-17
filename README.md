@@ -19,10 +19,10 @@ can act on, not noise.
 lrecon/
   cli.py         argparse + driver          core.py      orchestration (run)
   common.py      log, Host, keys, consts    sources.py   passive enum + DNS
-  enrich.py      ipinfo/shodan/nvd/favicon  intel.py     cloudflare/email/github/buckets/breach/auth-surface
+  enrich.py      ipinfo/cymru/rdap/shodan/nvd/favicon  intel.py  cloudflare/email/github/buckets/breach/auth-surface
   active.py      http probe + tcp scan      backends.py  ProjectDiscovery wiring
   state.py       cache + diff               report.py    markdown / html / live / screenshots
-  people.py      company email/people OSINT dorking.py   dork search (CSE/Brave/Vertex)
+  people.py      company email/people OSINT dorking.py   dork search (CSE/Brave/Vertex/DDG)
   llm.py         provider-neutral LLM layer news.py      factual company-intel (SEC EDGAR)
   dossier.py     dossier assembly + writers
 ```
@@ -79,9 +79,9 @@ renaming. Override with `LRECON_HTTPX=/path/to/httpx` if yours lives elsewhere.
 
 | Phase | What runs | Target touch |
 |---|---|---|
-| 1. Passive enum | crt.sh, Cert Spotter, Anubis, Wayback CDX, OTX (keyed), Shodan DNS, subfinder | none |
+| 1. Passive enum | crt.sh, Cert Spotter, Anubis, HackerTarget, Wayback CDX, OTX (keyed), Shodan DNS, subfinder | none |
 | 2. Resolution | shared fast resolver, A/AAAA/CNAME concurrent, wildcard filtering | DNS only |
-| 3. Enrichment | per **unique IP**: IPinfo (ASN/org/rDNS) + Shodan host / InternetDB (ports/CVE) | none (API) |
+| 3. Enrichment | per **unique IP**: IPinfo (ASN/org/rDNS), with keyless Team Cymru (ASN/org) + RDAP (org/abuse) filling any gap, plus Shodan host / InternetDB (ports/CVE) | none (API) |
 | 4. Active | HTTP probe, favicon hash, takeover checks, optional TCP scan | yes |
 | CF origin | Cloudflare detection + origin-IP candidates (+ optional confirm) | confirm step only |
 | Expansion | ASN->netblock (RIPEstat) + reverse-DNS sweep, rDNS wire-back | DNS only |
@@ -90,16 +90,20 @@ renaming. Override with `LRECON_HTTPX=/path/to/httpx` if yours lives elsewhere.
 | WHOIS/RDAP | domain registration data: registrar, created/expires, nameservers, status; falls back to classic WHOIS (port 43), then to `--vt`'s cached WHOIS text, for TLDs/environments where RDAP has nothing (always on) | none (third-party registry) |
 | Auth surface | passive OIDC/SSO discovery — reads each live host's `/.well-known/openid-configuration` and fingerprints the identity provider (Okta, Entra/Azure AD, Auth0, Ping, ADFS, Google, Keycloak). Discovery only: no login/credential probing (not run under `--passive-only`) | yes (one GET/host) |
 | People OSINT | company email enumeration: website scrape (keyless), Hunter.io, GitHub commit history, RocketReach | website scrape only |
-| Search-engine dorking | admin/login/config/backup/`.git`/API-doc exposure via Google Custom Search (opt-in, keyed — see [Search-engine dorking](#search-engine-dorking)) | none (API) |
+| Search-engine dorking | admin/login/config/backup/`.git`/API-doc exposure via Google Custom Search / Brave / Vertex, or the keyless DuckDuckGo fallback (opt-in — see [Search-engine dorking](#search-engine-dorking)) | none (API) |
 | VirusTotal domain intel | historical IP/hosting resolutions enriched with org/country + origin candidates, WHOIS mirror, reputation (opt-in, keyed — see [Domain intelligence & IP/hosting history](#domain-intelligence--iphosting-history-virustotal)) | none (API) |
 | Email verify | SMTP RCPT-TO probe of discovered emails (opt-in, `--verify-emails`) | yes, mail infra |
 | CVE | NVD CPE->CVE resolution (opt-in, cached) | none (API) |
 | Diff | change vs previous run snapshot | none |
 
-Sources are keyless except **Shodan**, **subfinder** and **OTX**. Shodan/InternetDB only
-hold data for IPs they have already indexed, so they are often empty — that is
-expected. IPinfo fills ASN/org/rDNS regardless of whether a token is
-configured — keyless requests just hit a lower, unauthenticated rate limit.
+Sources are keyless except **Shodan** and **OTX** (and the optional binary
+**subfinder**). Shodan/InternetDB only hold data for IPs they have already
+indexed, so they are often empty — that is expected. IPinfo fills ASN/org/rDNS
+regardless of whether a token is configured — keyless requests just hit a lower,
+unauthenticated rate limit — and when IPinfo returns no org, **Team Cymru**'s DNS
+zone and **RDAP** fill the ASN/org (and an abuse contact) with no key. Even
+search-engine dorking has a keyless path now: with no CSE/Brave/Vertex key, the
+**DuckDuckGo** backend runs (best-effort — see [Search-engine dorking](#search-engine-dorking)).
 
 ---
 
@@ -140,17 +144,21 @@ Run without activating (cron/scripts):
 
 ## API keys
 
-Both are optional. Precedence for each: **CLI flag > env var > config file**.
+All are optional — lrecon runs fully keyless, and the keyless rows below need no
+configuration. Precedence for each key: **CLI flag > env var > config file**.
 
 | Service | Purpose | Flag | Env | Free tier |
 |---|---|---|---|---|
 | Shodan | ports/CVE enrichment, passive DNS, cert search | `--shodan-key` | `SHODAN_API_KEY` | limited |
 | IPinfo | ASN / org / reverse-DNS / geo | `--ipinfo-key` | `IPINFO_TOKEN` | 50k/mo keyed; keyless also works at a lower, unauthenticated rate limit |
+| Team Cymru | keyless IP→ASN/org via its public DNS zone — fills ASN/org when IPinfo returns none | — | — | keyless, no HTTP rate limit |
+| RDAP (IP) | keyless IP→org + abuse contact via `rdap.org`'s RIR bootstrap — fills org when IPinfo/Cymru leave it blank | — | — | keyless |
+| HackerTarget | keyless passive-DNS subdomain enum (hostsearch) | — | — | keyless (~50 lookups/day shared) |
 | GitHub | code dorking for leaked secrets/hostnames; also company email harvest (see [People OSINT](#people-osint-user-enumeration)) | — | `GITHUB_TOKEN` | free |
 | HIBP | breach-by-domain (keyless list endpoint) | — | `HIBP_API_KEY` | keyless list |
 | Hunter.io | company email enumeration + naming-pattern detection | `--hunter-key` | `HUNTER_API_KEY` | limited |
 | RocketReach | company people search (name/title only — see below) | `--rocketreach-key` | `ROCKETREACH_API_KEY` | limited |
-| Search-engine dorking | `--dork` entry-point search (admin/login/config/backup exposure) via Google CSE / Brave Search / Vertex AI Search (`--dork-provider`) | `--google-cse-key`+`--google-cse-cx` / `--brave-key` / `--vertex-*` | `GOOGLE_CSE_KEY`+`GOOGLE_CSE_CX` / `BRAVE_SEARCH_API_KEY` / `VERTEX_*` | Google CSE 100/day, Brave 2k/mo |
+| Search-engine dorking | `--dork` entry-point search (admin/login/config/backup exposure) via Google CSE / Brave Search / Vertex AI Search, or the keyless DuckDuckGo fallback (`--dork-provider`) | `--google-cse-key`+`--google-cse-cx` / `--brave-key` / `--vertex-*` | `GOOGLE_CSE_KEY`+`GOOGLE_CSE_CX` / `BRAVE_SEARCH_API_KEY` / `VERTEX_*` | Google CSE 100/day, Brave 2k/mo; DuckDuckGo keyless (best-effort) |
 | VirusTotal | `--vt` domain intelligence — historical IP/hosting resolutions, WHOIS mirror, reputation | `--vt-key` | `VT_API_KEY` | 500/day, 4 req/min |
 | AlienVault OTX | passive-DNS subdomain enum. Anonymous access is refused (429), so this source contributes nothing without a key | `--otx-key` | `OTX_API_KEY` | free |
 
@@ -257,7 +265,7 @@ nuclei -l client.origin_ips.txt -o client_origin_nuclei.txt
 | `--company-name` | company name override for name-based people-enum sources (default: domain label) |
 | `--verify-emails` | SMTP RCPT-TO probe of discovered company emails (active, ROE-gated) |
 | `--dork` | search-engine dork for exposed admin/login/config/backup/`.git` paths (backend chosen by `--dork-provider`) |
-| `--dork-provider` | dork backend: `auto` (default), `google`, `brave`, or `vertex` — see [Search-engine dorking](#search-engine-dorking) |
+| `--dork-provider` | dork backend: `auto` (default), `google`, `brave`, `vertex`, or `ddg` (keyless DuckDuckGo, best-effort) — see [Search-engine dorking](#search-engine-dorking) |
 | `--google-cse-key` / `--google-cse-cx` | Google Custom Search API key + Engine ID (else env/config). Google CSE is closed to new customers |
 | `--brave-key` | Brave Search API key for `--dork` (else `BRAVE_SEARCH_API_KEY`/config) |
 | `--vertex-access-token` / `--vertex-project` / `--vertex-engine` / `--vertex-datastore` / `--vertex-location` | Vertex AI Search creds for `--dork` (else env/config) |
@@ -364,7 +372,7 @@ gets three layers of defense:
   as an empty result.
 - **Failures are legible**: the per-attempt statuses are logged, so an empty
   crt.sh result tells you *why* instead of vanishing silently. Cert Spotter, OTX,
-  Anubis, Wayback, and Shodan DNS continue to cover the run regardless.
+  Anubis, HackerTarget, Wayback, and Shodan DNS continue to cover the run regardless.
 
 ### When a source contributes 0
 
@@ -378,6 +386,7 @@ of those is a fact about the target:
 | **Wayback CDX** | working, and now **retried**. The URL was `http://` and `web.archive.org` 301s to HTTPS, which the shared enum client doesn't follow — so it returned nothing on *every* target. It also 429s routinely under load, which used to cost the source for the whole run; there are now 4 attempts with backoff, honouring `Retry-After`. |
 | **Anubis** | working. `jldc.me` 301s to `jonlu.ca`, which blocks automated clients — but that was never the canonical host. [Anubis-DB](https://github.com/jonluca/Anubis-DB) serves from **`anubisdb.com`**, and lrecon now queries that. |
 | **OTX** | **needs an API key.** Anonymous callers get `429 — "Anonymous access to this endpoint is limited. Please authenticate."` Set `--otx-key`/`OTX_API_KEY` and it works again; without one, the failure line says so rather than looking like a clean domain. |
+| **HackerTarget** | working, **keyless**. CSV `host,ip` passive-DNS lookups, no key. The free tier caps at ~50 lookups/day; over the cap it answers `API count exceeded`, which is reported as a blocked source — while a genuinely empty result (domain with no indexed hostnames) stays a clean `0`, not a failure. |
 
 A source that works for one domain in the scope is not reported as failed
 because it 403'd on another.
@@ -628,9 +637,9 @@ target, whereas the header test only says "answered without looking like
 Cloudflare", which a shared host or default vhost can do by accident. A cert
 match also settles it without sending a request past the handshake, so the
 confirmed case touches the target less than it used to. Every
-candidate IP is enriched with ASN/org (via IPinfo, if configured) so you can
-immediately see whether a leaked origin sits on the client's own infrastructure
-or a third party's. A confirmed origin is an **origin IP disclosure / WAF-bypass**
+candidate IP is enriched with ASN/org (via IPinfo if configured, else keyless
+Team Cymru/RDAP) so you can immediately see whether a leaked origin sits on the
+client's own infrastructure or a third party's. A confirmed origin is an **origin IP disclosure / WAF-bypass**
 finding; the report includes a baseline CVSS vector and remediation (restrict
 origin firewall to Cloudflare ranges / Authenticated Origin Pulls / cloudflared
 tunnel).
@@ -886,29 +895,34 @@ OSINT sources — because the free quotas are tight (Google CSE 100 queries/day,
 Brave 2k/month) and each domain burns ~7 queries; auto-running it could
 silently exhaust the allowance on a run where you didn't need it.
 
-**Three interchangeable backends.** Pick one with `--dork-provider`
-(`auto`/`google`/`brave`/`vertex`); `auto` uses whichever is configured,
-preferring Google CSE so existing key-holders keep their current behavior.
+**Four interchangeable backends.** Pick one with `--dork-provider`
+(`auto`/`google`/`brave`/`vertex`/`ddg`); `auto` uses whichever is configured,
+preferring Google CSE so existing key-holders keep their current behavior, and
+falling back to the keyless `ddg` backend when no search key is configured — so
+a zero-key run can still dork (best-effort).
 
-**Automatic failover.** With more than one backend configured, `auto` falls
+**Automatic failover.** With more than one backend available, `auto` falls
 through to the next one when a backend fails *terminally* — a revoked key, an
 exhausted quota, a rejected request. Since Google CSE is closed to new customers,
 a stale CSE key sitting beside a working Brave key is a realistic setup, and it
-would otherwise produce zero hits for the whole run. Failover resumes at the
-domain that failed (earlier domains were already swept), hits are deduped by URL
-across backends, and the startup line names the fallback chain. Quota use is
-unchanged when the first backend works, since nothing else is queried. Pinning a
-backend explicitly with `--dork-provider` never falls back.
+would otherwise produce zero hits for the whole run. The keyless `ddg` backend is
+always last in the chain, so keyed providers are always tried first and `ddg` is
+only the fallback. Failover resumes at the domain that failed (earlier domains
+were already swept), hits are deduped by URL across backends, and the startup
+line names the fallback chain. Quota use is unchanged when the first backend
+works, since nothing else is queried. Pinning a backend explicitly with
+`--dork-provider` never falls back.
 
 | Backend | Flag / env | Credentials | Notes |
 |---|---|---|---|
 | **google** | `--google-cse-key` + `--google-cse-cx` (`GOOGLE_CSE_KEY`/`GOOGLE_CSE_CX`) | API key + Custom Search Engine ID | Google Custom Search JSON API. **Closed to new customers** (2025) — existing keys keep working, but new users can't sign up. |
 | **brave** | `--brave-key` (`BRAVE_SEARCH_API_KEY`/`BRAVE_API_KEY`) | one API key | **Brave Search API** — the easiest replacement to obtain: free self-serve signup, a single key, plain REST, native `site:` support. Recommended for new users. |
 | **vertex** | `--vertex-access-token` + `--vertex-project` + `--vertex-engine` *or* `--vertex-datastore` (+ optional `--vertex-location`, default `global`) | OAuth access token + GCP project + Search app/data store | **Vertex AI Search** (Discovery Engine) — Google's official CSE successor for site-restricted search (up to 50 domains per data store). Mint the token with `gcloud auth print-access-token` (`VERTEX_ACCESS_TOKEN`/`GOOGLE_ACCESS_TOKEN`); no service-account SDK is added. |
+| **ddg** | none (keyless) | — | **DuckDuckGo Lite** — the keyless fallback so a no-key run can still dork. Best-effort HTML scraping of the no-JS endpoint: fragile markup and aggressive rate-limiting, so keyed providers always rank ahead. See the scraping note below. |
 
-All three take the same config-file/env/CLI precedence as every other key.
-For Vertex, config.json uses a `"vertex": { "access_token": …, "project": …,
-"engine": … }` object.
+The three keyed backends take the same config-file/env/CLI precedence as every
+other key (`ddg` needs none). For Vertex, config.json uses a
+`"vertex": { "access_token": …, "project": …, "engine": … }` object.
 
 **Result scoping.** Google CSE constrains results at the API level
 (`siteSearchFilter`); Brave and Vertex are additionally post-filtered by each
@@ -916,11 +930,17 @@ hit's host, so a result only counts when its hostname is the target domain or
 a subdomain of it — regardless of how a search engine's query-operator
 precedence handles the `site:` in an `OR`-containing dork.
 
-**No raw search-engine scraping.** Like the [People OSINT](#people-osint-user-enumeration)
-LinkedIn decision above, lrecon does not scrape Google, Bing, or DuckDuckGo
-HTML result pages directly — that means defeating anti-automation measures and
-violating those platforms' terms of service. Every dork backend is an
-official, keyed, documented search API.
+**Scraping posture.** The keyed backends (google/brave/vertex) are official,
+documented search APIs — lrecon does not scrape Google, Bing, or Google's HTML
+result pages, which would mean defeating anti-automation measures (the same
+reasoning as the [People OSINT](#people-osint-user-enumeration) LinkedIn decision
+above). The one exception is `ddg`, which scrapes DuckDuckGo Lite — the no-JS
+HTML endpoint. The distinction that keeps this acceptable is narrow: that
+LinkedIn ruling is about defeating login walls and JS challenges, and DDG Lite is
+a plain static endpoint with no such anti-automation to defeat. It is still
+best-effort and unofficial — the markup can change without notice and DDG
+rate-limits aggressively — so it is the keyless *fallback* only (keyed providers
+always win) and is never auto-preferred over an API backend.
 
 A hit is a search-engine-indexed page matching a dork pattern, not a
 confirmed live exposure — verify each is actually reachable before
