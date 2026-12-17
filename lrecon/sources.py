@@ -277,10 +277,12 @@ async def enum_hackertarget(client, domain: str) -> set:
 
     Free and no key, but the free tier caps at ~50 lookups/day: over the cap it
     answers 200 with the body `API count exceeded - Increase Quota with Membership`,
-    which must read as a blocked source, not a domain with no hosts. Its error and
-    notice bodies are a single plain-text line with no comma, whereas every real
-    answer is `host,ip` CSV — so "no line has a comma" is the blocked/empty signal
-    (and avoids misreading a subdomain like `error.x` as an error marker).
+    which must read as a blocked source, not a domain with no hosts. A real answer
+    is `host,ip` CSV; the quota/error notices are a single comma-less line. So CSV
+    rows are parsed first (never misreading a subdomain like `error.x`, whose line
+    has a comma), and only a comma-less body is classified: a quota/`error` notice
+    is a blocked source, while an empty or "no records" body is a valid empty
+    result — not a failure.
     """
     try:
         r = await client.get("https://api.hackertarget.com/hostsearch/",
@@ -289,14 +291,17 @@ async def enum_hackertarget(client, domain: str) -> set:
             return _source_failed("hackertarget", domain, f"HTTP {r.status_code}")
         text = (r.text or "").strip()
         rows = [ln for ln in text.splitlines() if "," in ln]
-        if not rows:
-            return _source_failed("hackertarget", domain, text[:80] or "empty response")
-        out = SourceSet()
-        for line in rows:
-            host = line.split(",", 1)[0].strip().lower().lstrip("*.")
-            if host and name_in_scope(host, domain):
-                out.add(host)
-        return out
+        if rows:
+            out = SourceSet()
+            for line in rows:
+                host = line.split(",", 1)[0].strip().lower().lstrip("*.")
+                if host and name_in_scope(host, domain):
+                    out.add(host)
+            return out
+        low = text.lower()
+        if "api count exceeded" in low or low.startswith("error"):
+            return _source_failed("hackertarget", domain, text[:80] or "blocked")
+        return SourceSet()                         # empty / "no records" — a real empty result
     except Exception as e:
         return _source_failed("hackertarget", domain, _exc_detail(e))
 

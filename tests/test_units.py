@@ -184,6 +184,24 @@ async def test_asn_cymru_returns_empty_on_nxdomain(monkeypatch):
     assert await enrich.asn_cymru("203.0.113.9", None) == {}
 
 
+def test_synth_asn_org_prefers_cymru_name_then_rdap_then_bare_asn():
+    # Cymru has the name -> use it.
+    assert enrich.synth_asn_org({"asn": "AS1", "org": "Acme"}, {"org": "RDAP Co"}) == "AS1 Acme"
+    # Cymru ASN but no name -> RDAP's name fills the gap, ASN kept (the P2 fix:
+    # a bare "AS1" must not lock in and shut RDAP out, nor become the org name).
+    out = enrich.synth_asn_org({"asn": "AS1"}, {"org": "RDAP Co"})
+    assert out == "AS1 RDAP Co"
+    h = Host("a.t.example")
+    enrich.apply_ipinfo(h, {"org": out}, "1.2.3.4")
+    assert h.ip_asn == {"1.2.3.4": "AS1"} and h.ip_org == {"1.2.3.4": "RDAP Co"}
+    # Cymru ASN, no name anywhere -> bare ASN (unavoidable, but honest).
+    assert enrich.synth_asn_org({"asn": "AS1"}, {}) == "AS1"
+    # No Cymru ASN -> RDAP org alone.
+    assert enrich.synth_asn_org({}, {"org": "RDAP Co"}) == "RDAP Co"
+    # Nothing from either source.
+    assert enrich.synth_asn_org({}, None) is None
+
+
 async def test_rdap_ip_parses_org_and_abuse_contact_keyless():
     data = {
         "name": "GOOGLE-NET",
@@ -649,8 +667,27 @@ async def test_enum_hackertarget_quota_exceeded_is_failed_not_empty():
 
 async def test_enum_hackertarget_error_body_is_failed():
     out = await sources.enum_hackertarget(_FakeEnumClient(
-        {"api.hackertarget.com": _FakeRespText(200, "error no records found")}), "target.example")
+        {"api.hackertarget.com": _FakeRespText(200, "error check your search parameter")}),
+        "target.example")
     assert out == set() and out.failed
+
+
+async def test_enum_hackertarget_empty_success_is_empty_not_failed():
+    # A domain with no indexed hostnames returns a successful empty/"no records"
+    # body — a valid empty result, not a blocked source (the P2 fix).
+    for body in ("", "No records found"):
+        out = await sources.enum_hackertarget(_FakeEnumClient(
+            {"api.hackertarget.com": _FakeRespText(200, body)}), "target.example")
+        assert out == set() and not out.failed
+
+
+async def test_enum_hackertarget_csv_row_named_error_is_not_mistaken_for_error():
+    # A real subdomain line like "error.x,1.2.3.4" has a comma, so it parses as a
+    # host and never trips the comma-less error-body classifier.
+    out = await sources.enum_hackertarget(_FakeEnumClient(
+        {"api.hackertarget.com": _FakeRespText(200, "error.target.example,1.2.3.4")}),
+        "target.example")
+    assert out == {"error.target.example"} and not out.failed
 
 
 async def test_passive_enum_filter_also_rejects_lookalikes(monkeypatch):

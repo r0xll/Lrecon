@@ -155,6 +155,20 @@ async def asn_cymru(ip, resolver_ns) -> dict:
     return await cached("cymru", ip, _fetch)
 
 
+def synth_asn_org(cy: dict, rd: dict | None) -> str | None:
+    """Combine keyless Cymru + RDAP results into the `AS#### Name` string that
+    `apply_ipinfo` parses, or None if neither gives anything.
+
+    Prefers a real org name (Cymru's AS-name, else RDAP's) over a bare ASN, so a
+    missing Cymru name doesn't lock in `AS####` as the org and shut RDAP out —
+    the ASN is kept and the name filled from whichever source has it."""
+    cy, rd = cy or {}, rd or {}
+    name = cy.get("org") or rd.get("org")
+    if cy.get("asn"):
+        return f"{cy['asn']} {name or ''}".strip()
+    return rd.get("org") or None
+
+
 async def rdap_ip(client, ip) -> dict:
     """Keyless IP RDAP (via the rdap.org bootstrap redirector to the authoritative
     RIR): `{net_name, org, abuse}` of whatever is present, else {}. Standards-

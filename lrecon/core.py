@@ -529,21 +529,21 @@ async def run(domains, args, keys) -> list:
                             ports_coro, enrich_ipinfo(client, ip, ipinfo_token))
                     # Keyless ASN/org fallback: IPinfo's free tier often omits
                     # org/asn, so fill from Team Cymru's DNS zone (synthesizing
-                    # the "AS#### Name" string apply_ipinfo already parses), then
-                    # RDAP for any remaining org plus an abuse contact. Only when
-                    # IPinfo gave nothing — key-holders incur no extra lookups.
+                    # the "AS#### Name" string apply_ipinfo already parses) plus
+                    # RDAP for an org name and an abuse contact. Only when IPinfo
+                    # gave nothing — key-holders incur no extra lookups.
                     abuse = None
                     if not (info or {}).get("org"):
                         info = dict(info or {})
                         cy = await asn_cymru(ip, ns)
-                        if cy.get("asn"):
-                            info["org"] = f"{cy['asn']} {cy.get('org') or ''}".strip()
-                            info.setdefault("country", cy.get("country"))
                         rd = await rdap_ip(client, ip)
                         if rd:
-                            if not info.get("org") and rd.get("org"):
-                                info["org"] = rd["org"]
                             abuse = rd.get("abuse")
+                        org = synth_asn_org(cy, rd)
+                        if org:
+                            info["org"] = org
+                            if cy.get("country"):
+                                info.setdefault("country", cy["country"])
                 return ip, ports_data, info, abuse
             results = await _gather_with_progress(
                 (enrich_ip(ip) for ip in unique_ips),
