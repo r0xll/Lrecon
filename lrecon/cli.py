@@ -358,12 +358,14 @@ def _recon(argv=None, emit_dossier: bool = False) -> None:
                          "directory listings, .git/backup leaks, etc. (~7 queries per domain; "
                          "explicit flag even with a key configured, since free quotas are tight). "
                          "Backend auto-selected from configured creds — see --dork-provider")
-    ap.add_argument("--dork-provider", choices=["auto", "google", "brave", "vertex"],
+    ap.add_argument("--dork-provider", choices=["auto", "google", "brave", "vertex", "ddg"],
                     default="auto",
                     help="dork search backend: google (Custom Search JSON API — closed to new "
                          "customers), brave (Brave Search API — easiest free signup), vertex "
-                         "(Vertex AI Search / Discovery Engine). 'auto' picks the first configured, "
-                         "preferring google for existing key-holders")
+                         "(Vertex AI Search / Discovery Engine), ddg (keyless DuckDuckGo Lite — "
+                         "best-effort HTML scraping, fragile and rate-limited). 'auto' picks the "
+                         "first configured, preferring google for existing key-holders, and falls "
+                         "back to the keyless ddg backend when no search key is configured")
     ap.add_argument("--google-cse-key", help="Google Custom Search API key (else env/config)")
     ap.add_argument("--google-cse-cx", help="Google Custom Search Engine ID (else env/config)")
     ap.add_argument("--brave-key", help="Brave Search API key (else BRAVE_SEARCH_API_KEY/config)")

@@ -1,17 +1,18 @@
 from __future__ import annotations
-from urllib.parse import urlparse
+import re
+from urllib.parse import parse_qs, unquote, urlparse
 from .common import *
 
 # --------------------------------------------------------------------------- #
 # Search-engine dorking — finds exposed admin/login panels, config/env files,
-# directory listings, .git/backup leaks, etc. via `site:` dorks. Every backend
-# is an official, keyed, ToS-compliant search API — deliberately NOT raw
-# Google/DuckDuckGo HTML scraping, which would carry the same ToS/reliability
-# risk already ruled out for LinkedIn scraping in people.py (defeating
-# anti-automation measures on a platform whose terms prohibit it, rather than
-# using an approved API).
+# directory listings, .git/backup leaks, etc. via `site:` dorks. The keyed
+# backends are official, ToS-compliant search APIs — deliberately NOT raw HTML
+# scraping. The one exception is `ddg`, a keyless DuckDuckGo-Lite fallback added
+# so a zero-key run can still dork; its narrow justification (a static endpoint
+# with no anti-automation to defeat, unlike the LinkedIn scrape ruled out in
+# people.py) and its best-effort caveats are documented at its definition below.
 #
-# Three interchangeable backends, auto-selected from whichever credentials are
+# Four interchangeable backends, auto-selected from whichever credentials are
 # configured (override with --dork-provider):
 #
 #   * google — Google Custom Search JSON API. **Closed to new customers** as of
@@ -25,6 +26,9 @@ from .common import *
 #     store). Needs a GCP project + a Search app/data store + an OAuth access
 #     token (e.g. `gcloud auth print-access-token`) — no service-account SDK
 #     is pulled in, keeping the dependency set minimal.
+#   * ddg    — DuckDuckGo Lite, keyless. The auto fallback when no search key is
+#     configured, and the only backend that scrapes HTML. Best-effort: fragile
+#     markup and aggressive rate-limiting, so keyed providers always rank ahead.
 #
 # Dorking is opt-in via --dork even when a key is configured (unlike the
 # lower-cost People OSINT sources, which auto-run on key presence): the free
@@ -260,6 +264,67 @@ async def vertex_dork(client, domain: str, creds: dict, limiter) -> tuple:
 
 
 # --------------------------------------------------------------------------- #
+# DuckDuckGo Lite — the one keyless fallback, so a zero-key run still dorks.
+#
+# This is HTML scraping of lite.duckduckgo.com (the no-JS interface), which the
+# keyed API backends above were deliberately built to avoid. The distinction
+# that makes it acceptable here — and keeps it consistent with ruling out the
+# LinkedIn scrape in people.py — is narrow: that ruling was about *defeating
+# anti-automation measures* (login walls, JS challenges) on a platform whose
+# terms forbid it. DDG Lite is a plain static-HTML endpoint with no such measure
+# to defeat. It is still best-effort and unofficial: the markup can change
+# without notice and DDG rate-limits aggressively, so it is registered LAST
+# (keyed providers always win) and documented as fragile in --dork-provider.
+# --------------------------------------------------------------------------- #
+_DDG_HREF = re.compile(r'<a\b[^>]*\bhref="([^"]+)"', re.IGNORECASE)
+
+
+def _ddg_unwrap(href: str) -> str | None:
+    """Return the real result URL from a DDG Lite link, or None for a non-result
+    link (nav, ads marked `/y.js`, in-page anchors). Result links on Lite are
+    either direct `https://…` or wrapped as `//duckduckgo.com/l/?uddg=<enc>`."""
+    if href.startswith("//duckduckgo.com/l/") or href.startswith("/l/"):
+        q = parse_qs(urlparse("https:" + href if href.startswith("//") else href).query)
+        target = (q.get("uddg") or [None])[0]
+        return unquote(target) if target else None
+    if href.startswith(("http://", "https://")):
+        return href
+    return None
+
+
+def _parse_ddg_response(html: str) -> list:
+    out, seen = [], set()
+    for href in _DDG_HREF.findall(html or ""):
+        link = _ddg_unwrap(href)
+        if not link:
+            continue
+        host = (urlparse(link).hostname or "").lower()
+        if not host or host.endswith("duckduckgo.com") or link in seen:
+            continue
+        seen.add(link)
+        out.append({"title": "", "link": link, "snippet": ""})
+    return out
+
+
+async def ddg_dork(client, domain: str, limiter) -> tuple:
+    """Keyless dork via DuckDuckGo Lite. Returns (hits, terminal) — same contract
+    as the keyed backends. A 202/429 is DDG's rate-limit/bot challenge, which will
+    recur for every remaining domain, so it is terminal."""
+    async def search_one(query):
+        r = await client.post("https://lite.duckduckgo.com/lite/",
+                              data={"q": f"site:{domain} {query}"},
+                              headers={"Content-Type": "application/x-www-form-urlencoded"},
+                              timeout=25, follow_redirects=True)
+        if r.status_code == 200:
+            return _scoped(_parse_ddg_response(r.text), domain), False
+        if r.status_code in (202, 403, 429):
+            log("[!] ddg dork: rate-limited / bot challenge — stopping")
+            return [], True
+        return [], False
+    return await _run_templates(domain, limiter, search_one)
+
+
+# --------------------------------------------------------------------------- #
 # Backend selection + unified per-domain entry point.
 # --------------------------------------------------------------------------- #
 def _vertex_ready(creds) -> bool:
@@ -268,17 +333,19 @@ def _vertex_ready(creds) -> bool:
                 and (creds.get("engine") or creds.get("datastore")))
 
 
-DORK_PROVIDER_ORDER = ("google", "brave", "vertex")
+DORK_PROVIDER_ORDER = ("google", "brave", "vertex", "ddg")
 
 
 def configured_dork_providers(keys: dict, requested: str | None = "auto") -> list:
     """Every usable dork backend, in the order they should be tried.
 
     `auto`/None returns all configured backends, preferring Google CSE so
-    existing key-holders keep their current behavior, then Brave, then Vertex.
-    An explicit `requested` provider returns just that one, and only if its
-    credentials are actually present (else `[]`, so the caller reports "not
-    configured") — pinning a backend must never silently fall back to another.
+    existing key-holders keep their current behavior, then Brave, then Vertex,
+    and finally the keyless DuckDuckGo fallback — always available, so a run
+    with no search keys at all can still dork (best-effort). An explicit
+    `requested` provider returns just that one, and only if its credentials are
+    actually present (ddg needs none) — else `[]`, so the caller reports "not
+    configured"; pinning a backend must never silently fall back to another.
 
     The list matters because a backend can fail *terminally* mid-run (revoked
     key, exhausted quota): Google CSE is closed to new customers, so a stale CSE
@@ -289,6 +356,7 @@ def configured_dork_providers(keys: dict, requested: str | None = "auto") -> lis
         "google": bool(keys.get("google_cse") and keys.get("google_cse_cx")),
         "brave": bool(keys.get("brave")),
         "vertex": _vertex_ready(keys.get("vertex")),
+        "ddg": True,                                   # keyless — always usable
     }
     if requested and requested != "auto":
         return [requested] if ready.get(requested) else []
@@ -312,4 +380,6 @@ async def dork_domain(client, domain: str, provider: str, keys: dict, limiter) -
         return await brave_dork(client, domain, keys["brave"], limiter)
     if provider == "vertex":
         return await vertex_dork(client, domain, keys["vertex"], limiter)
+    if provider == "ddg":
+        return await ddg_dork(client, domain, limiter)
     return [], True

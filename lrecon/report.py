@@ -1211,6 +1211,11 @@ def write_markdown(hosts, domains, res, path) -> None:
         lines.append("")
         lines.append("> **Bold** ports are non-web services (SSH, RDP, databases, etc.) — the "
                      "HTTP probe never touches them, so they need a manual look.")
+    abuse = host_abuse_contacts(hosts)
+    if abuse:
+        lines += ["", "**Abuse contacts (RDAP, keyless):**"]
+        for email in sorted(abuse):
+            lines.append(f"- `{email}` — {'; '.join(sorted(abuse[email]))}")
 
     if vulns:
         lines += ["", "## CVE hits (validate before reporting)", ""]
@@ -1326,6 +1331,22 @@ def host_asn_orgs(h) -> str:
     if pairs:
         return "; ".join(sorted(pairs))
     return " ".join(x for x in (h.asn, (h.org or "")[:24]) if x) or "—"
+
+
+def host_abuse_contacts(hosts) -> dict:
+    """Map each distinct RDAP abuse email to the ASN/Org label(s) it covers.
+
+    Abuse contacts are per-netblock, so many hosts share one — collapse to a
+    small "who to notify" note instead of repeating it on every table row.
+    """
+    out: dict[str, set] = {}
+    for h in hosts:
+        if getattr(h, "wildcard", False):
+            continue
+        email = getattr(h, "abuse", None)
+        if email:
+            out.setdefault(email, set()).add(host_asn_orgs(h))
+    return out
 
 
 def _html_export_button(table_id: str, filename: str) -> str:
@@ -2173,6 +2194,12 @@ def write_html(hosts, domains, res, path, shots_dir=None) -> None:
     if any_nonweb:
         body += ('<p class="note">Highlighted ports are non-web services (SSH, RDP, databases, '
                 'etc.) — the HTTP probe never touches them, so they need a manual look.</p>')
+    abuse = host_abuse_contacts(hosts)
+    if abuse:
+        items = "".join(
+            f"<li><code>{esc(email)}</code> — {esc('; '.join(sorted(abuse[email])))}</li>"
+            for email in sorted(abuse))
+        body += (f'<p class="note">Abuse contacts (RDAP, keyless):</p><ul class="note">{items}</ul>')
     sections.append(_html_section("attacksurface", "Attack surface", len(rows), body, open_default=True))
 
     # ---- CVE hits ----
