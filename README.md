@@ -24,7 +24,7 @@ lrecon/
   state.py       cache + diff               report.py    markdown / html / live / screenshots
   people.py      company email/people OSINT dorking.py   dork search (CSE/Brave/Vertex/DDG)
   llm.py         provider-neutral LLM layer news.py      factual company-intel (SEC EDGAR)
-  dossier.py     dossier assembly + writers
+  dossier.py     dossier assembly + writers scope.py     --exclude rules + request guard
 ```
 
 ## Optional backends (ProjectDiscovery + psql)
@@ -254,6 +254,8 @@ nuclei -l client.origin_ips.txt -o client_origin_nuclei.txt
 | Flag | Effect |
 |---|---|
 | `-iL, --domains-file` | read targets (domains, IPs, CIDRs) from a file, one per line, merged with positional targets |
+| `--exclude TARGET` | never touch this host, IP, CIDR or IP range; repeatable or comma-separated — see [Excluding targets](#excluding-targets) |
+| `--exclude-file FILE` | read `--exclude` entries from a file, one per line, `#` comments allowed |
 | `--ip-cap N` | max host addresses to expand from a single CIDR target (default 1024) |
 | `--passive-only` | OSINT sources + host lookup only; no resolution/HTTP/portscan |
 | `--all` | turn on every OSINT/informational check that's otherwise opt-in only due to quota/speed/binary availability — `--buckets --dork --vt --nvd --asn-expand`. Does **not** enable `--active-ports`/`--verify-emails`/`--nuclei` (those send live traffic at the target and stay explicit — see below) |
@@ -1097,6 +1099,34 @@ enrichment/candidate collection — including all people-OSINT discovery,
 before `--verify-emails` — is passive.
 
 ---
+
+### Excluding targets
+
+Use `--exclude` for anything the rules of engagement put off limits:
+
+```bash
+lrecon example.com --exclude mail.example.com --exclude 203.0.113.0/28
+lrecon example.com --exclude '*.prod.example.com,192.0.2.10-20' --exclude-file off_limits.txt
+```
+
+- `mail.example.com` covers that host **and everything under it**;
+  `*.prod.example.com` covers only what is under it.
+- Addresses can be a single IP, a CIDR or a range (`192.0.2.10-20`).
+- A host is also dropped if **any** of its addresses, or its CNAME, is excluded.
+- Excluded names are dropped before they are resolved. Address rules need one DNS
+  lookup first, to learn where a name points.
+- Every HTTP request and browser screenshot is checked again as it is sent,
+  including each redirect. Zone transfers and SMTP checks skip excluded servers.
+- An entry lrecon can't parse stops the run instead of being ignored. Ports and
+  paths can't be excluded, only whole hosts.
+
+Excluded hosts are left out of the live-URL, target, origin-IP and handoff files,
+and listed with the reason under **Excluded from testing** in the report. Third-party
+sources such as certificate logs may still be asked about the parent domain.
+
+While exclusions are active, the `httpx` binary is replaced by the built-in prober
+(it follows redirects by itself), and nuclei runs with `-disable-redirects`. If you
+pass lrecon's files to other tools, their own redirect handling is up to you.
 
 ## Legal / ROE
 

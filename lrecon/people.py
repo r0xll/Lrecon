@@ -272,7 +272,7 @@ async def _smtp_read_response(reader) -> int:
 
 
 async def verify_emails(domain: str, emails: list, resolver_ns, mail_from: str | None = None,
-                        timeout: float = 10.0) -> dict:
+                        timeout: float = 10.0, exclude=None) -> dict:
     out = {e: "unknown" for e in emails}
     if not _HAVE_DNS or not emails:
         return out
@@ -288,6 +288,11 @@ async def verify_emails(domain: str, emails: list, resolver_ns, mail_from: str |
     if not mx_hosts:
         log(f"[!] email verify {domain}: null MX (accepts no mail)")
         return out
+    if exclude:
+        mx_hosts = [m for m in mx_hosts if not await exclude.contact(m)]
+        if not mx_hosts:
+            log(f"[i] email verify {domain}: every MX is excluded — not contacted")
+            return out
 
     # Try each MX in preference order, not just the most-preferred: the primary
     # may be down or greylisting connections while a secondary answers.

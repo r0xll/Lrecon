@@ -258,7 +258,7 @@ async def naabu_scan(host: str, ports=None) -> list | None:
     return sorted({j["port"] for j in _jsonl(out) if j.get("port")})
 
 
-async def nuclei_scan(urls, severity=None, rate=150) -> list | None:
+async def nuclei_scan(urls, severity=None, rate=150, follow_redirects=True) -> list | None:
     if not have("nuclei") or not urls:
         return None
     inp = "\n".join(urls).encode()
@@ -270,6 +270,8 @@ async def nuclei_scan(urls, severity=None, rate=150) -> list | None:
           "-stats", "-stats-interval", "5"]
     if severity:
         cmd += ["-severity", severity]
+    if not follow_redirects:                 # exclusions active: a redirect could leave scope
+        cmd.append("-disable-redirects")
     out = await _run_nuclei(cmd, stdin=inp, timeout=1800)
     findings = []
     for j in _jsonl(out):

@@ -2,6 +2,7 @@ from __future__ import annotations
 import asyncio, csv, json
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from .common import *
 from .intel import DKIM_SELECTORS, SPF_MAX_LOOKUPS, mx_banner_suggestion
 from .headers import header_gaps
@@ -553,6 +554,15 @@ def write_markdown(hosts, domains, res, path) -> None:
         f"- Wildcard-suspect (filtered): **{len(wildcards)}**",
         f"- **Potential entry points: {len(entry_points)}**", "",
     ]
+
+    excluded = res.get("excluded") or {}
+    if excluded:
+        lines += ["## Excluded from testing", "",
+                  "Not contacted, at the operator's instruction. Nothing in this report says "
+                  "anything about their security.", "",
+                  f"- Rules: {', '.join(f'`{r}`' for r in excluded['rules'])}"]
+        lines += [f"- {name} — {why}" for name, why in sorted(excluded["hosts"].items())]
+        lines.append("")
 
     if entry_points:
         lines += ["## ⚠ Potential entry points — chase these first", "",
@@ -1413,6 +1423,19 @@ def write_html(hosts, domains, res, path, shots_dir=None) -> None:
         body = '<p class="note">No high-confidence entry points identified from this pass.</p>'
     sections.append(_html_section("entrypoints", "⚠ Potential entry points", len(entry_points),
                                   body, open_default=True))
+
+    # ---- Excluded from testing (--exclude) ----
+    excluded = res.get("excluded") or {}
+    if excluded:
+        rows = "".join(f"<tr><td>{esc(n)}</td><td>{esc(why)}</td></tr>"
+                       for n, why in sorted(excluded["hosts"].items()))
+        body = (f'<p class="note">Not contacted, at the operator\'s instruction. Nothing in this '
+                f'report says anything about their security. Rules: '
+                f'{", ".join(f"<code>{esc(r)}</code>" for r in excluded["rules"])}</p>'
+                + (f'<table id="t-excluded"><tr><th>Host</th><th>Why</th></tr>{rows}</table>'
+                   if rows else ""))
+        sections.append(_html_section("excluded", "Excluded from testing",
+                                      len(excluded["hosts"]), body))
 
     # ---- Attack-surface heat (composite risk ranking) ----
     heat = [h for h in hosts if getattr(h, "risk_score", 0) > 0]
@@ -2549,7 +2572,35 @@ document.addEventListener('DOMContentLoaded', function() {{
     Path(path).write_text(doc)
 
 
-async def screenshot_hosts(urls, out_dir) -> int:
+async def _guard_page(page, exclude) -> None:
+    """Refuse excluded destinations for everything a page loads.
+
+    Uses the DevTools Fetch domain rather than page.route(): Playwright's routing
+    only sees the first URL of a redirect chain, and a redirect into an excluded
+    host is exactly the case that matters."""
+    cdp = await page.context.new_cdp_session(page)
+    pending = set()
+
+    async def decide(event):
+        host = urlsplit(event["request"]["url"]).hostname
+        try:
+            if host and await exclude.contact(host):
+                await cdp.send("Fetch.failRequest", {"requestId": event["requestId"],
+                                                     "errorReason": "BlockedByClient"})
+            else:
+                await cdp.send("Fetch.continueRequest", {"requestId": event["requestId"]})
+        except Exception:
+            pass                            # page already closed
+
+    def paused(event):
+        task = asyncio.ensure_future(decide(event))
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+    cdp.on("Fetch.requestPaused", paused)
+    await cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
+
+
+async def screenshot_hosts(urls, out_dir, exclude=None) -> int:
     try:
         from playwright.async_api import async_playwright
     except Exception:
@@ -2559,10 +2610,16 @@ async def screenshot_hosts(urls, out_dir) -> int:
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     n = 0
     async with async_playwright() as p:
-        browser = await p.chromium.launch()
+        # One process per page tree, so the guard's session also sees cross-site frames.
+        browser = await p.chromium.launch(
+            args=["--disable-features=IsolateOrigins,site-per-process",
+                  "--disable-site-isolation-trials"] if exclude else [])
         for url in urls:
             try:
-                page = await browser.new_page()
+                page = await browser.new_page(
+                    **({"service_workers": "block"} if exclude else {}))
+                if exclude:
+                    await _guard_page(page, exclude)
                 await page.goto(url, timeout=15000, wait_until="domcontentloaded")
                 safe = url.replace("https://", "").replace("http://", "").replace("/", "_")[:80]
                 await page.screenshot(path=str(Path(out_dir) / f"{safe}.png"))

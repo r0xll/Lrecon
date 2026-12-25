@@ -783,7 +783,7 @@ async def ripestat_prefixes(client, asn: str) -> list:
     return out
 
 
-async def reverse_dns_sweep(prefixes, resolver_ns, cap=4096) -> dict:
+async def reverse_dns_sweep(prefixes, resolver_ns, cap=4096, exclude=None) -> dict:
     """PTR-sweep IPv4 prefixes (bounded). Returns {ip: hostname}."""
     if not _HAVE_DNS:
         return {}
@@ -797,6 +797,8 @@ async def reverse_dns_sweep(prefixes, resolver_ns, cap=4096) -> dict:
         if net.version != 4 or net.num_addresses > 65536:   # skip v6 + huge nets
             continue
         for ip in net.hosts():
+            if exclude and exclude.ip(ip):
+                continue
             targets.append(str(ip))
             if len(targets) >= cap:
                 break

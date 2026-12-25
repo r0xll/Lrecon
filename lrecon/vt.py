@@ -92,7 +92,7 @@ async def vt_ip_history(client, domain: str, api_key: str, limit: int = 20) -> l
 
 async def enrich_ip_history(client, vt_intel: dict, ipinfo_token, cf_nets,
                             live_by_domain: dict | None = None,
-                            resolver_ns=None) -> int:
+                            resolver_ns=None, exclude=None) -> int:
     """Attach ASN/org/country to each historical IP, and mark origin candidates.
 
     A bare list of past IPs and dates is close to unusable on an engagement: it
@@ -150,7 +150,8 @@ async def enrich_ip_history(client, vt_intel: dict, ipinfo_token, cf_nets,
             r["rdns"] = data.get("hostname")
             behind_cf = in_cf(r["ip"], nets)
             r["cloudflare"] = behind_cf
-            r["origin_candidate"] = bool(fronted and not behind_cf and r["ip"] not in live)
+            r["origin_candidate"] = bool(fronted and not behind_cf and r["ip"] not in live
+                                         and not (exclude and exclude.ip(r["ip"])))
     return len(unique)
 
 

@@ -2,14 +2,17 @@
 import argparse
 import asyncio
 import base64
+import collections
 import csv
 import ipaddress
 import json
 import re
+import socket
 import sys
 import tempfile
 from pathlib import Path
 
+import httpx
 import pytest
 
 import lrecon
@@ -8166,3 +8169,256 @@ def test_email_subject_collapses_root_fallback_but_keeps_own_records():
     # Subdomain with its own DKIM / MTA-STS -> its own key.
     assert es({**fallback, "domain": "m.acme.example", "dkim": True}) == "m.acme.example"
     assert es({**fallback, "domain": "m.acme.example", "mta_sts": "v=STSv1; id=x"}) == "m.acme.example"
+
+
+# --------------------------------------------------------------------------- #
+# --exclude: hosts and networks that must never be touched
+# --------------------------------------------------------------------------- #
+from lrecon import scope
+from lrecon.scope import Exclusions, ExcludedTarget
+
+
+def test_exclusions_match_names_and_addresses():
+    e = Exclusions(["mail.target.example", "*.dev.target.example", "203.0.113.0/24",
+                    "192.0.2.10-20", "2001:db8::/32", "https://old.target.example/"])
+    hit = ["mail.target.example", "x.mail.target.example", "MAIL.target.example.",
+           "a.dev.target.example", "old.target.example"]
+    miss = ["target.example", "xmail.target.example", "dev.target.example"]
+    assert all(e.name(n) for n in hit) and not any(e.name(n) for n in miss)
+    assert all(e.ip(i) for i in ("203.0.113.9", "192.0.2.10", "192.0.2.20", "2001:db8::1",
+                                 "::ffff:203.0.113.9"))
+    assert not any(e.ip(i) for i in ("203.0.114.1", "192.0.2.21", "2001:db9::1"))
+    assert not Exclusions() and Exclusions().host(Host("a.example", ips=["1.1.1.1"])) is None
+
+
+def test_exclusions_reject_anything_not_understood():
+    """A typo that is silently ignored means scanning a host without permission."""
+    for bad in ("203.0.113.0/33", "203.0.113.300", "mail", "", "*", "https://a.example/admin",
+                "a.example/admin", "a.example:8443", "203.0.113.9-5"):
+        with pytest.raises(ValueError):
+            Exclusions([bad])
+
+
+def test_load_exclusions_merges_flags_and_file(tmp_path):
+    f = tmp_path / "x.txt"
+    f.write_text("# do not touch\nmail.target.example  # prod\n\n203.0.113.0/24, 192.0.2.1\n")
+    e = scope.load_exclusions(["a.example,b.example", "c.example"], str(f))
+    assert e.rules == ["a.example", "b.example", "c.example", "mail.target.example",
+                       "203.0.113.0/24", "192.0.2.1"]
+    f.write_text("# nothing\n")
+    for values, path in (([""], None), (["a.example"], str(f))):     # looks set, excludes nothing
+        with pytest.raises(ValueError):
+            scope.load_exclusions(values, path)
+
+
+def test_exclusions_cover_a_host_by_any_address_or_cname():
+    e = Exclusions(["203.0.113.0/24", "legacy.vendor.example"])
+    assert "203.0.113.5" in e.host(Host("a.example", ips=["198.51.100.1", "203.0.113.5"]))
+    assert "CNAME" in e.host(Host("b.example", cname="legacy.vendor.example"))
+    assert e.host(Host("c.example", ips=["198.51.100.1"])) is None
+
+
+def test_split_targets_leaves_out_exclusions_before_the_cap():
+    e = Exclusions(["192.0.2.1-3", "mail.target.example"])
+    domains, ips = cli.split_targets(
+        ["target.example", "mail.target.example", "192.0.2.0/29", "192.0.2.2"], 2, e)
+    assert domains == ["target.example"] and ips == ["192.0.2.4", "192.0.2.5"]
+
+
+def _fake_getaddrinfo(table):
+    def fake(host, port, *a, **k):
+        if host not in table:
+            raise socket.gaierror("unknown")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0)) for ip in table[host]]
+    return fake
+
+
+async def test_request_guard_checks_every_redirect_hop(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo({
+        "ok.example": ["198.51.100.1"], "alias.example": ["203.0.113.7"]}))
+    reached = []
+
+    def handler(request):
+        reached.append(request.url.host)
+        return httpx.Response(302, headers={"location": "https://alias.example/"})
+    e = Exclusions(["203.0.113.0/24"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                  event_hooks=e.request_guard(strict=True)) as c:
+        with pytest.raises(ExcludedTarget):
+            await c.get("https://ok.example/", follow_redirects=True)
+        with pytest.raises(ExcludedTarget):                 # can't be shown to be allowed
+            await c.get("https://unresolvable.example/")
+        # The in-scope host keeps its own answer; only the redirect is refused.
+        h = Host("ok.example", ips=["198.51.100.1"])
+        await active.http_probe(c, h)
+        assert h.http_status == 302 and h.final_url == "https://ok.example"
+    assert set(reached) == {"ok.example"}
+
+
+_NET = {
+    "target.example": ["198.51.100.1"], "www.target.example": ["198.51.100.1"],
+    "app.target.example": ["198.51.100.2"],
+    "mail.target.example": ["198.51.100.3"],        # excluded by name
+    "deep.mail.target.example": ["198.51.100.4"],   # ... and so is everything under it
+    "vpn.target.example": ["203.0.113.5"],          # excluded by address
+    "redir.target.example": ["198.51.100.6"],       # in scope, redirects to an excluded host
+    "ns1.target.example": ["203.0.113.53"],         # nameserver on an excluded address
+    "ns2.target.example": ["198.51.100.53"],
+    "mx.target.example": ["203.0.113.25"],          # MX on an excluded address
+}
+_OFF_LIMITS = {"mail.target.example", "deep.mail.target.example", "vpn.target.example",
+               "ns1.target.example", "mx.target.example", "new.mail.target.example"}
+
+
+def _run_cli(monkeypatch, tmp_path, *extra):
+    """Drive the real CLI end to end on a fake network, recording every contact."""
+    from lrecon import cache as _c, core
+    seen = {"http": [], "tcp": [], "dns": [], "axfr": []}
+
+    class Resolver:
+        async def resolve(self, name, rtype):
+            seen["dns"].append(name)
+            if rtype == "A" and name in _NET:
+                return list(_NET[name])
+            if name == "target.example" and rtype == "NS":
+                return ["ns1.target.example.", "ns2.target.example."]
+            if name == "target.example" and rtype == "MX":
+                return [_FakeMXRecord("mx.target.example", 10)]
+            if name == "target.example" and rtype == "TXT":
+                return [_FakeTXTRecord("v=spf1 ip4:203.0.113.77 -all")]
+            raise Exception("no answer")
+
+        async def resolve_address(self, ip):
+            raise Exception("no answer")
+    for mod in (sources, intel, people):
+        monkeypatch.setattr(mod, "get_resolver", lambda ns: Resolver())
+
+    async def resolve_full(name, ns):
+        seen["dns"].append(name)
+        return list(_NET.get(name, [])), None, name not in _NET
+    for mod in (core, intel):
+        monkeypatch.setattr(mod, "resolve_full", resolve_full)
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo(_NET))
+
+    async def passive(client, domains, keys, no_pd=False):
+        return ({n: {"ct"} for n in _NET if not n.startswith(("ns", "mx"))}, {"ct": 7}, {})
+    monkeypatch.setattr(core, "passive_enum", passive)
+
+    def handler(request):
+        host = request.url.host
+        seen["http"].append(host)
+        if host == "redir.target.example":
+            return httpx.Response(302, headers={"location": "https://vpn.target.example/"})
+        if host in _NET:
+            return httpx.Response(200, text='<a href="https://new.mail.target.example/">x</a>')
+        return httpx.Response(404)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(core.httpx, "AsyncClient",
+                        lambda **k: real(transport=httpx.MockTransport(handler), **k))
+
+    async def open_connection(host, port, **k):
+        seen["tcp"].append(host)
+        raise OSError("refused")
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+
+    async def xfr(ip, *a, **k):
+        seen["axfr"].append(ip)
+        raise OSError("refused")
+    monkeypatch.setattr(intel.dns.asyncquery, "inbound_xfr", xfr)
+
+    async def no_people(*a, **k):
+        return [Person(email="a@target.example", source={"t"})]
+    monkeypatch.setattr(core, "enumerate_people", no_people)
+    monkeypatch.setattr(core, "verify_keys", lambda *a, **k: asyncio.sleep(0))
+    monkeypatch.setattr(cli, "load_keys", lambda a: collections.defaultdict(
+        lambda: None, hunter="k"))
+    monkeypatch.setattr(state, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(_c, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(enrich.RateLimiter, "wait", lambda self: asyncio.sleep(0))
+    out = tmp_path / "out"
+    try:
+        cli._recon(["target.example", "203.0.113.4/31", "--no-pd", "--no-progress", "--active-ports",
+                    "--ports", "22", "--api-scan", "--verify-emails", "-o", str(out / "r"), *extra])
+    finally:
+        _c.configure(enabled=False)
+    files = {p.suffixes[-1] if len(p.suffixes) < 2 else "".join(p.suffixes): p.read_text()
+             for p in out.iterdir() if p.is_file()}
+    return seen, files
+
+
+def test_excluded_hosts_are_never_contacted_end_to_end(monkeypatch, tmp_path):
+    seen, files = _run_cli(monkeypatch, tmp_path,
+                           "--exclude", "mail.target.example", "--exclude", "203.0.113.0/24")
+    assert not _OFF_LIMITS & set(seen["http"])
+    assert not _OFF_LIMITS & set(seen["tcp"])
+    assert not [t for t in seen["tcp"] + seen["axfr"] if t.startswith("203.0.113.")]
+    # A name excluded by name isn't even looked up.
+    assert not [n for n in seen["dns"] if n.endswith("mail.target.example")]
+    # Everything else was still tested, including the host behind a refused redirect.
+    assert {"target.example", "app.target.example", "redir.target.example"} <= set(seen["http"])
+    assert "198.51.100.2" in seen["tcp"] and seen["axfr"] == ["198.51.100.53"]
+
+    doc = json.loads(files[".json"])
+    names = {h["subdomain"]: h for h in doc["hosts"]}
+    assert not _OFF_LIMITS & set(names)
+    assert names["redir.target.example"]["http_status"] == 302
+    assert doc["excluded"]["rules"] == ["mail.target.example", "203.0.113.0/24"]
+    assert {"mail.target.example", "deep.mail.target.example", "vpn.target.example"} \
+        <= set(doc["excluded"]["hosts"])
+    # Nothing off limits leaks into the files handed on to other tools.
+    for suffix, text in files.items():
+        if suffix in (".live.txt", ".targets.csv", ".handoff.sh", ".origin_ips.txt"):
+            assert not [n for n in _OFF_LIMITS if n in text] and "203.0.113." not in text, suffix
+    assert "Excluded from testing" in files[".md"] and "Excluded from testing" in files[".html"]
+
+
+def test_same_run_without_exclusions_does_contact_them(monkeypatch, tmp_path):
+    """Control for the test above: the fake network really does expose these."""
+    seen, files = _run_cli(monkeypatch, tmp_path)
+    assert {"mail.target.example", "vpn.target.example"} <= set(seen["http"])
+    assert "203.0.113.5" in seen["tcp"] and "mx.target.example" in seen["tcp"]
+    assert "203.0.113.53" in seen["axfr"] and "new.mail.target.example" in seen["dns"]
+    assert "Excluded from testing" not in files[".md"] + files[".html"]
+
+
+def test_cli_stops_on_a_bad_exclusion_or_when_nothing_is_left(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "run", lambda *a: pytest.fail("scan must not start"))
+    for argv, msg in ((["target.example", "--exclude", "10.0.0.0/33"], "not a valid IP or CIDR"),
+                      (["target.example", "--exclude", "target.example"], "every target is excluded")):
+        with pytest.raises(SystemExit):
+            cli._recon(argv + ["-o", str(tmp_path / "r")])
+        assert msg in capsys.readouterr().err
+
+
+async def test_cf_origin_and_vt_history_drop_excluded_addresses(monkeypatch):
+    from lrecon import vt as _vt
+    e = Exclusions(["45.79.10.0/24"])
+    nets = [ipaddress.ip_network(c) for c in CF_FALLBACK]
+    hosts = {"target.example": Host("target.example", ips=["104.16.5.5"]),
+             "dev.target.example": Host("dev.target.example", ips=["45.79.10.20"])}
+    monkeypatch.setattr(intel, "get_resolver", lambda ns: _FakeDNSResolver({}))
+    res = await intel.cloudflare_origin_analysis(
+        _NoHTTP(), _NoHTTP(), ["target.example"], hosts, {}, nets, active=True,
+        resolver_ns=None, exclude=e)
+    assert res["detected"] and res["candidates"] == {}
+
+    hist = {"target.example": {"ip_history": [{"ip": "45.79.10.20"}]}}
+
+    async def owner(*a):
+        return {"org": "AS1 X"}
+    monkeypatch.setattr(_vt, "enrich_ipinfo", owner)
+    await _vt.enrich_ip_history(None, hist, None, nets, {"target.example": {"104.16.5.5"}}, exclude=e)
+    assert hist["target.example"]["ip_history"][0]["origin_candidate"] is False
+
+
+async def test_nuclei_does_not_follow_redirects_with_exclusions(monkeypatch):
+    cmds = []
+
+    async def fake_run(cmd, stdin, timeout=0):
+        cmds.append(cmd)
+        return ""
+    monkeypatch.setattr(backends, "have", lambda t: True)
+    monkeypatch.setattr(backends, "_run_nuclei", fake_run)
+    await backends.nuclei_scan(["https://a.example"])
+    await backends.nuclei_scan(["https://a.example"], follow_redirects=False)
+    assert "-disable-redirects" not in cmds[0] and "-disable-redirects" in cmds[1]

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .common import log, load_keys, DEFAULT_RESOLVERS, TOP_PORTS, _HAVE_DNS, USER_AGENT, CONFIG_PATH
 from .core import run, verify_keys
+from .scope import Exclusions, load_exclusions
 from .sources import load_wordlist
 from .intel import organizational_domain
 from .dorking import configured_dork_providers, select_dork_provider
@@ -58,7 +59,7 @@ def clean_host_token(tok: str) -> str:
     return t.strip().lstrip("*.").rstrip(".").lower()
 
 
-def split_targets(tokens: list, ip_cap: int) -> tuple:
+def split_targets(tokens: list, ip_cap: int, exclude=None) -> tuple:
     """Partition seed tokens into `(domains, ips)`.
 
     A token that parses as an IP address or CIDR *and* contains `.`/`:` is an IP
@@ -70,6 +71,9 @@ def split_targets(tokens: list, ip_cap: int) -> tuple:
     `--asn-cap`). Both lists are deduped with order preserved. Domain tokens are
     run through clean_host_token so a pasted URL becomes a bare hostname; this
     runs only after the IP/CIDR parse, so a CIDR is classified on its raw form.
+
+    Targets matching `exclude` are left out, before `ip_cap` is counted so an
+    excluded part of a CIDR doesn't use up the allowance.
     """
     import ipaddress
 
@@ -98,20 +102,48 @@ def split_targets(tokens: list, ip_cap: int) -> tuple:
             net = as_net(host)
             label = host
             if net is None:
-                domains.append(host)
+                if exclude and exclude.name(host):
+                    log(f"[!] target {host} is excluded — skipping it")
+                else:
+                    domains.append(host)
                 continue
         if net.num_addresses == 1:
-            ips.append(str(net.network_address))
+            if exclude and exclude.ip(net.network_address):
+                log(f"[!] target {label} is excluded — skipping it")
+            else:
+                ips.append(str(net.network_address))
             continue
-        added = 0
+        added = skipped = 0
         for ip in net.hosts():
+            if exclude and exclude.ip(ip):
+                skipped += 1
+                continue
             if added >= ip_cap:
                 log(f"[!] {label}: expands to {net.num_addresses} addresses — capped at "
                     f"{ip_cap} (raise with --ip-cap)")
                 break
             ips.append(str(ip))
             added += 1
+        if skipped:
+            log(f"[i] {label}: {skipped} excluded address(es) left out")
     return list(dict.fromkeys(domains)), list(dict.fromkeys(ips))
+
+
+def _add_exclude_args(ap) -> None:
+    ap.add_argument("--exclude", action="append", metavar="TARGET",
+                    help="never touch this host, IP, CIDR or IP range (repeatable, or "
+                         "comma-separated). A hostname also covers everything under it; "
+                         "'*.dev.example.com' covers only what is under it. Hosts that resolve "
+                         "or redirect to an excluded address are skipped too")
+    ap.add_argument("--exclude-file", metavar="FILE",
+                    help="read --exclude entries from a file, one per line (# comments allowed)")
+
+
+def _load_exclusions(ap, args) -> Exclusions:
+    try:
+        return load_exclusions(args.exclude, args.exclude_file)
+    except (OSError, ValueError) as e:
+        ap.error(f"--exclude/--exclude-file: {e}")
 
 
 def apply_all_flag(args) -> None:
@@ -235,6 +267,9 @@ def _print_dry_run(args) -> None:
     for name, tier in plan:
         log(f"    - {name}")
         log(f"        {tier}")
+    excl = getattr(args, "exclusions", None)
+    if excl:
+        log(f"[i] excluded from every phase: {', '.join(excl.rules)}")
     log("[i] dry run complete — exiting before any network activity")
 
 
@@ -282,6 +317,7 @@ def _recon(argv=None, emit_dossier: bool = False) -> None:
                     help="read targets from a file, one per line (# comments and blank "
                          "lines skipped) — domains, IPs and CIDRs; merged with any "
                          "positional targets, deduped")
+    _add_exclude_args(ap)
     ap.add_argument("--check-backends", action="store_true",
                     help="validate optional backends (ProjectDiscovery tools + psql) + "
                          "parser mapping, then exit")
@@ -504,11 +540,17 @@ def _recon(argv=None, emit_dossier: bool = False) -> None:
     # (already IP-keyed) enrichment phase. Keeping them out of args.domains is
     # load-bearing: every domain-scoped step (whois, wildcard, www favicon
     # seeding, endswith scope checks) would choke on an IP literal.
-    args.domains, args.ip_targets = split_targets(args.domains, args.ip_cap)
+    args.exclusions = _load_exclusions(ap, args)
+    if args.exclusions:
+        log(f"[i] exclusions: {', '.join(args.exclusions.rules)}")
+    had_targets = bool(args.domains)
+    args.domains, args.ip_targets = split_targets(args.domains, args.ip_cap, args.exclusions)
     if args.ip_targets:
         log(f"[i] {len(args.ip_targets)} IP target(s) in scope — enriched and probed "
             f"directly, no subdomain enumeration")
 
+    if had_targets and not args.domains and not args.ip_targets:
+        ap.error("every target is excluded — nothing to scan")
     if not args.domains and not args.ip_targets:
         ap.error("provide at least one domain or IP/CIDR (or use --check-backends)")
 
@@ -618,7 +660,8 @@ def _recon(argv=None, emit_dossier: bool = False) -> None:
                                     "asn", "favicon_pivots", "nuclei", "diff", "per_source",
                                     "entry_points", "whois", "dorks", "dns", "mail_infra", "vt",
                                     "auth_surface", "certs", "axfr", "security_txt",
-                                    "tracking_correlation", "social", "org_assets")}
+                                    "tracking_correlation", "social", "org_assets",
+                                    "excluded")}
     full["hosts"] = [h.to_dict() for h in hosts]
     full["people"] = [p.to_dict() for p in res.get("people") or []]
     Path(json_path).write_text(json.dumps(full, indent=2, default=str))
@@ -652,7 +695,7 @@ def _recon(argv=None, emit_dossier: bool = False) -> None:
     if args.screenshots:
         urls = [l for l in Path(live_path).read_text().splitlines() if l]
         shot_dir = f"{out_base}_shots"
-        n = asyncio.run(screenshot_hosts(urls, shot_dir))
+        n = asyncio.run(screenshot_hosts(urls, shot_dir, exclude=args.exclusions))
         if n:
             shots_dir = shot_dir
             outputs.append(shot_dir + "/")
@@ -734,6 +777,7 @@ def _cmd_enum(argv) -> None:
     ap.add_argument("domains", nargs="*", help="in-scope domain(s)")
     ap.add_argument("-d", "--domain", action="append", dest="extra_domains", help="domain (repeatable)")
     ap.add_argument("-iL", "--domains-file", help="read domains from a file")
+    _add_exclude_args(ap)
     ap.add_argument("--names", help="optional newline-delimited name list for pattern generation")
     ap.add_argument("--company", dest="company_name", help="company name (RocketReach)")
     ap.add_argument("--company-name", dest="company_name", help=argparse.SUPPRESS)
@@ -766,6 +810,10 @@ def _cmd_enum(argv) -> None:
             ap.error(f"--domains-file: {e}")
     if not domains:
         ap.error("provide at least one domain")
+    exclusions = _load_exclusions(ap, args)
+    domains = [d for d in domains if not exclusions.name(d)]
+    if not domains:
+        ap.error("every domain is excluded — nothing to do")
     args.domains = domains
     args.out = _ensure_out_dir(ap, args.out)          # create the output dir up front
     keys = load_keys(args)
@@ -785,7 +833,8 @@ def _cmd_enum(argv) -> None:
                 if not d_people:
                     continue
                 statuses = await _people.verify_emails(d, [p.email for p in d_people], ns,
-                                                        mail_from=getattr(args, "mail_from", None))
+                                                        mail_from=getattr(args, "mail_from", None),
+                                                        exclude=exclusions)
                 for p in d_people:
                     p.smtp_status = statuses.get(p.email)
         return people

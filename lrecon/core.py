@@ -7,6 +7,7 @@ import httpx
 from .common import *
 from .sources import *
 from .enrich import *
+from .scope import Exclusions
 from .intel import *
 from .active import *
 from .state import *
@@ -271,15 +272,40 @@ async def run(domains, args, keys) -> list:
     limits = httpx.Limits(max_connections=args.concurrency)
     headers = {"User-Agent": USER_AGENT}
     shodan_limiter = RateLimiter(per_second=1.0)
+    excl = getattr(args, "exclusions", None) or Exclusions()
+    excluded_hosts = {}                         # {name: why} — discovered, then dropped
+
+    def drop_excluded():
+        """Remove excluded hosts from the pipeline. Called whenever hosts join
+        it, before anything resolves or contacts them, and again once their
+        addresses are known."""
+        for n in [n for n, h in hosts.items() if excl.host(h)]:
+            h = hosts.pop(n)
+            if not h.wildcard:                  # wildcard phantoms aren't real hosts
+                excluded_hosts[n] = excl.host(h)
+
+    async def add_host(name, source):
+        """Resolve and register a host found mid-run; None if it is excluded."""
+        nh = Host(subdomain=name, source={source})
+        if not excl.host(nh) and not args.passive_only:
+            nh.ips, nh.cname, nh.nxdomain = await resolve_full(name, ns)
+        why = excl.host(nh)
+        if why:
+            excluded_hosts[name] = why
+            return None
+        hosts[name] = nh
+        return nh
 
     # `client` verifies certs — used for calls to trusted third-party APIs (Shodan,
     # IPinfo, GitHub, HIBP, NVD, crt.sh, etc.), several of which carry API keys/tokens.
     # `probe_client` skips verification — needed when touching engagement targets
     # directly (self-signed / mismatched certs are common there).
     async with httpx.AsyncClient(limits=limits, headers=headers, verify=True,
-                                follow_redirects=False) as client, \
+                                follow_redirects=False,
+                                event_hooks=excl.request_guard(strict=False)) as client, \
               httpx.AsyncClient(limits=limits, headers=headers, verify=False,
-                                follow_redirects=False) as probe_client:
+                                follow_redirects=False,
+                                event_hooks=excl.request_guard(strict=True)) as probe_client:
 
         await verify_keys(client, keys, dorking=bool(getattr(args, "dork", False)))
         shodan_key = keys.get("shodan")           # re-sync: verify_keys() may have nulled either
@@ -294,6 +320,7 @@ async def run(domains, args, keys) -> list:
         else:
             host_sources, per_source, failed_sources = {}, {}, {}
         hosts = {n: Host(subdomain=n, source=set(srcs)) for n, srcs in host_sources.items()}
+        drop_excluded()
         breakdown = "  ".join(f"{s}={per_source[s]}" for s in sorted(per_source)) or "none"
         log(f"[+] {len(hosts)} unique subdomains  |  by source: {breakdown}")
         # `otx=0` from a blocked source and `otx=0` from a clean domain look
@@ -317,6 +344,7 @@ async def run(domains, args, keys) -> list:
             words = getattr(args, "brute_words", [])
             cands = brute_candidates(domains, set(hosts), words,
                                      cap=getattr(args, "brute_cap", 5000))
+            cands = [c for c in cands if not excl.name(c)]
             wl_set = {f"{w.lower()}.{d.lower()}" for w in words for d in domains}
             for name in cands:
                 hosts[name] = Host(subdomain=name,
@@ -428,6 +456,7 @@ async def run(domains, args, keys) -> list:
                     return h
                 await _gather_with_progress((do_resolve(h) for h in hosts.values()),
                                             "resolving", use_prog)
+            drop_excluded()                     # now that addresses are known
             log(f"[+] {sum(1 for h in hosts.values() if h.ips and not h.wildcard)} "
                 f"resolving (non-wildcard) hosts")
 
@@ -460,6 +489,8 @@ async def run(domains, args, keys) -> list:
                 if not seed:
                     continue
                 for nsname in await ns_records(d, ns):
+                    if excl.name(nsname):
+                        continue
                     _ips, _cn, ns_nx = await resolve_full(nsname, ns)
                     if ns_nx:
                         seed.ns_takeover = (
@@ -484,6 +515,13 @@ async def run(domains, args, keys) -> list:
             if ip not in hosts:
                 hosts[ip] = Host(subdomain=ip, ips=[ip], source={"ip-seed"})
                 n_ip_seed += 1
+        drop_excluded()
+        if excluded_hosts:
+            log(f"[i] exclusions: {len(excluded_hosts)} discovered host(s) dropped — "
+                f"they will not be contacted")
+        if excl.has_networks and args.passive_only:
+            log("[i] exclusions: --passive-only does not resolve names, so a listed host "
+                "may still sit on an excluded address (nothing is contacted)")
         if n_ip_seed:
             log(f"[+] {n_ip_seed} IP target(s) added directly for enrichment/probe")
 
@@ -620,10 +658,13 @@ async def run(domains, args, keys) -> list:
             # httpx batch (tech fingerprint) is per-list, since the expansion
             # hosts aren't known when the seed set is probed.
             async def probe_hosts(host_list, desc="probing"):
+                host_list = [h for h in host_list if not excl.host(h)]
                 if not host_list:
                     return
                 httpx_data = None
-                if not args.no_pd:
+                # The httpx binary follows redirects on its own, out of reach of
+                # the exclusion check, so exclusions force the Python prober.
+                if not args.no_pd and not excl:
                     httpx_data = await backends.httpx_probe([h.subdomain for h in host_list])
                     if httpx_data is not None:
                         log(f"[+] HTTP probe via httpx backend ({len(httpx_data)} responded)")
@@ -649,10 +690,9 @@ async def run(domains, args, keys) -> list:
                                    and any(name_in_scope(n, d) for d in domains))[:exc_cap]
                 exc_hosts = []
                 for n in new_names:
-                    nh = Host(subdomain=n, source={"excavate"})
-                    nh.ips, nh.cname, nh.nxdomain = await resolve_full(n, ns)
-                    hosts[n] = nh
-                    exc_hosts.append(nh)
+                    nh = await add_host(n, "excavate")
+                    if nh:
+                        exc_hosts.append(nh)
                 if exc_hosts:
                     log(f"[+] excavate: {len(exc_hosts)} new in-scope host(s) mined from "
                         f"response bodies/headers")
@@ -742,6 +782,9 @@ async def run(domains, args, keys) -> list:
 
                 async def read_cert(name, port):
                     async with cert_sem:
+                        # Connects by name, so check what it resolves to now.
+                        if await excl.contact(name):
+                            return None
                         c = await fetch_cert(name, port)
                     return {"host": name, "port": port, **c} if c else None
 
@@ -774,7 +817,7 @@ async def run(domains, args, keys) -> list:
             cf_nets = await load_cf_ranges(client)
             cf = await cloudflare_origin_analysis(
                 client, probe_client, domains, hosts, keys, cf_nets,
-                active=not args.passive_only, resolver_ns=ns)
+                active=not args.passive_only, resolver_ns=ns, exclude=excl)
             if cf["detected"]:
                 conf = sum(1 for v in cf["candidates"].values() if v["confirmed"])
                 log(f"[+] Cloudflare detected on {len(cf['fronted'])} host(s) — "
@@ -794,7 +837,8 @@ async def run(domains, args, keys) -> list:
                                      and (h.subdomain == d or h.subdomain.endswith("." + d))
                                      for ip in h.ips}
             n_hist_ips = await enrich_ip_history(client, vt_intel, ipinfo_token,
-                                                 cf_nets, live_by_domain, resolver_ns=ns)
+                                                 cf_nets, live_by_domain, resolver_ns=ns,
+                                                 exclude=excl)
             if n_hist_ips:
                 n_origin = sum(1 for v in vt_intel.values()
                                for r in (v.get("ip_history") or [])
@@ -838,12 +882,11 @@ async def run(domains, args, keys) -> list:
                 w = f"www.{d}"
                 if w in hosts:
                     continue
-                nh = Host(subdomain=w, source={"seed-www"})
-                nh.ips, nh.cname, nh.nxdomain = await resolve_full(w, ns)
-                if not nh.ips:
-                    continue
-                hosts[w] = nh
-                www_seeds.append(nh)
+                nh = await add_host(w, "seed-www")
+                if nh and not nh.ips:
+                    del hosts[w]
+                elif nh:
+                    www_seeds.append(nh)
             if www_seeds:
                 await probe_hosts(www_seeds, desc="probing seed www for favicon")
 
@@ -882,6 +925,7 @@ async def run(domains, args, keys) -> list:
             new_favicon_hosts = [
                 Host(subdomain=n, ips=[ip], source={"favicon"})
                 for n, ip in sorted(expand_hosts.items()) if n not in hosts]
+            new_favicon_hosts = [h for h in new_favicon_hosts if not excl.host(h)]
             if getattr(args, "favicon_expand", False) and new_favicon_hosts and not args.passive_only:
                 log(f"[!] --favicon-expand: probing {len(new_favicon_hosts)} host(s) matched "
                     f"only by favicon — outside the seed domains; confirm they are in your SOW")
@@ -897,10 +941,7 @@ async def run(domains, args, keys) -> list:
         # ---- rDNS wire-back: add in-scope PTR names as hosts ----
         for h in list(hosts.values()):
             if h.rdns and any(name_in_scope(h.rdns, d) for d in domains) and h.rdns not in hosts:
-                nh = Host(subdomain=h.rdns, source={"rdns"})
-                if not args.passive_only:
-                    nh.ips, nh.cname, nh.nxdomain = await resolve_full(h.rdns, ns)
-                hosts[h.rdns] = nh
+                await add_host(h.rdns, "rdns")
 
         # ---- TLS SAN wire-back: add in-scope names found on live certs ----
         # Same shape as the rDNS wire-back above. in_scope_cert_names() drops
@@ -912,11 +953,8 @@ async def run(domains, args, keys) -> list:
             for name in in_scope_cert_names(cert, domains):
                 if name in hosts:
                     continue
-                nh = Host(subdomain=name, source={"tls-san"})
-                if not args.passive_only:
-                    nh.ips, nh.cname, nh.nxdomain = await resolve_full(name, ns)
-                hosts[name] = nh
-                san_added += 1
+                if await add_host(name, "tls-san"):
+                    san_added += 1
         if san_added:
             log(f"[+] tls-san: {san_added} new in-scope host(s) from certificate SANs")
 
@@ -932,11 +970,16 @@ async def run(domains, args, keys) -> list:
                 prefixes = await ripestat_prefixes(client, asn)
                 asn_info[asn] = prefixes
                 if prefixes:
-                    swept = await reverse_dns_sweep(prefixes, ns, cap=args.asn_cap)
+                    swept = await reverse_dns_sweep(prefixes, ns, cap=args.asn_cap,
+                                                    exclude=excl)
                     added = 0
                     for ip, host in swept.items():
                         if any(name_in_scope(host, d) for d in domains) and host not in hosts:
-                            hosts[host] = Host(subdomain=host, ips=[ip], source={"asn-rdns"})
+                            nh = Host(subdomain=host, ips=[ip], source={"asn-rdns"})
+                            if excl.host(nh):
+                                excluded_hosts[host] = excl.host(nh)
+                                continue
+                            hosts[host] = nh
                             added += 1
                     # An ASN that yielded nothing is the normal case and says
                     # nothing an operator can act on. One summary line records
@@ -989,7 +1032,8 @@ async def run(domains, args, keys) -> list:
             async def _dns(d):
                 rec = await dns_lookup(d, ns)
                 mx = rec.get("mx") or []
-                entries = await mail_infra_lookup(client, mx, ipinfo_token, ns) if mx else None
+                entries = await mail_infra_lookup(client, mx, ipinfo_token, ns,
+                                                  exclude=excl) if mx else None
                 return d, rec, entries
             for d, rec, entries in await _gather_with_progress(
                     (_dns(d) for d in domains), "DNS records", use_prog):
@@ -1025,7 +1069,7 @@ async def run(domains, args, keys) -> list:
         if not args.passive_only:
             for d in domains:
                 ns_names = (dns_records.get(d) or {}).get("ns") or []
-                result = await zone_transfer(d, ns_names, ns)
+                result = await zone_transfer(d, ns_names, ns, exclude=excl)
                 axfr[d] = result
                 if result["transferred"]:
                     total = sum(result["transferred"].values())
@@ -1185,7 +1229,8 @@ async def run(domains, args, keys) -> list:
                 if not any(dom == rd or dom.endswith("." + rd) for rd in roots):
                     continue
                 statuses = await verify_emails(dom, [p.email for p in d_people], ns,
-                                               mail_from=getattr(args, "mail_from", None))
+                                               mail_from=getattr(args, "mail_from", None),
+                                               exclude=excl)
                 for p in d_people:
                     p.smtp_status = statuses.get(p.email)
             n_valid = sum(1 for p in people if p.smtp_status == "valid")
@@ -1276,10 +1321,13 @@ async def run(domains, args, keys) -> list:
             live_urls = [h.final_url or f"{h.scheme}://{h.subdomain}"
                          for h in hosts.values()
                          if h.http_status and not h.wildcard]
+            live_urls = [u for u in live_urls
+                         if not await excl.contact(httpx.URL(u).host)]
             if live_urls and backends.have("nuclei"):
                 log(f"[+] nuclei scanning {len(live_urls)} live host(s)"
                     + (f" (severity>={args.nuclei_severity})" if args.nuclei_severity else ""))
-                res = await backends.nuclei_scan(live_urls, severity=args.nuclei_severity)
+                res = await backends.nuclei_scan(live_urls, severity=args.nuclei_severity,
+                                                 follow_redirects=not excl)
                 nuclei = res or []
                 log(f"[+] nuclei: {len(nuclei)} finding(s)")
             elif not backends.have("nuclei"):
@@ -1339,6 +1387,9 @@ async def run(domains, args, keys) -> list:
     ip_targets = getattr(args, "ip_targets", None)
     if args.diff:
         diff = diff_snapshot(load_prev_snapshot(domains, ip_targets), host_list)
+        # Newly excluded is not gone: the host was never looked at this time.
+        diff["gone_hosts"] = [g for g in diff["gone_hosts"]
+                              if g not in excluded_hosts and not excl.target(g)]
     save_snapshot(domains, host_list, ip_targets)
 
     return {"hosts": host_list, "per_source": dict(per_source), "cf": cf,
@@ -1349,6 +1400,7 @@ async def run(domains, args, keys) -> list:
             "vt": vt_intel, "auth_surface": auth_surfaces, "certs": certs,
             "axfr": axfr, "security_txt": security_txts,
             "tracking_correlation": tracking_correlation, "social": social,
-            "org_assets": org_assets}
+            "org_assets": org_assets,
+            "excluded": {"rules": excl.rules, "hosts": excluded_hosts} if excl else {}}
 
 
