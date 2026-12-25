@@ -3,7 +3,7 @@ import asyncio, html, ipaddress, json, re
 import httpx
 from .common import *
 from .sources import cname_target_status, get_resolver, resolve_full
-from .enrich import enrich_ipinfo
+from .enrich import enrich_ipinfo, fill_ip_owner
 from .tlsinfo import cert_matches_scope, fetch_cert, in_scope_cert_names
 
 # --------------------------------------------------------------------------- #
@@ -41,8 +41,8 @@ async def cloudflare_origin_analysis(client, probe_client, domains, hosts, keys,
       * SPF ip4:/ip6: literals and MX host IPs on the apex
       * Shodan cert search: ssl.cert.subject.CN:"domain" -> non-CF IPs
     Confirmation (active, touches candidate IP): spoofed Host header.
-    Every candidate is also enriched with ASN/org (IPinfo, if a token is
-    configured) so the report shows who actually hosts the leaked origin.
+    Every candidate is also enriched with ASN/org (IPinfo, else Team Cymru/RDAP)
+    so the report shows who actually hosts the leaked origin.
 
     `client` (cert-verified) is used for the Shodan API lookup; `probe_client`
     (unverified) is used to touch candidate origin IPs directly, since those
@@ -148,15 +148,16 @@ async def cloudflare_origin_analysis(client, probe_client, domains, hosts, keys,
                 except Exception:
                     continue
 
-    # 5. ASN/org enrichment for each candidate IP — reuses the same IPinfo
-    # enrichment path as in-scope hosts, so a client can immediately see
+    # 5. ASN/org enrichment for each candidate IP — the same IPinfo-then-keyless
+    # path as in-scope hosts, so a client can immediately see
     # who actually hosts a leaked origin (own datacenter vs. a cloud
     # provider vs. another org's shared infrastructure). IPinfo's /json
     # endpoint works keylessly, so this runs even without a token.
     ipinfo_token = keys.get("ipinfo")
     if cands:
         for ip in list(cands):
-            info = await enrich_ipinfo(client, ip, ipinfo_token)
+            info = await fill_ip_owner(
+                client, ip, await enrich_ipinfo(client, ip, ipinfo_token), resolver_ns)
             org = info.get("org")           # e.g. "AS15169 Google LLC"
             asn = org_name = None
             if org:
@@ -1126,7 +1127,9 @@ async def mail_infra_lookup(client, mx_records: list, ipinfo_token: str | None, 
             except Exception:
                 pass
         if entry["ips"]:
-            info = await enrich_ipinfo(client, entry["ips"][0], ipinfo_token)
+            ip = entry["ips"][0]
+            info = await fill_ip_owner(
+                client, ip, await enrich_ipinfo(client, ip, ipinfo_token), resolver_ns)
             org = info.get("org")           # e.g. "AS15169 Google LLC"
             if org:
                 parts = org.split(" ", 1)

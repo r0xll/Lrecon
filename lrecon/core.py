@@ -527,33 +527,33 @@ async def run(domains, args, keys) -> list:
                         # Keyless ipinfo: overlap the per-IP GET with the ports fetch.
                         ports_data, info = await asyncio.gather(
                             ports_coro, enrich_ipinfo(client, ip, ipinfo_token))
-                    # Keyless ASN/org fallback: IPinfo's free tier often omits
-                    # org/asn, so fill from Team Cymru's DNS zone (synthesizing
-                    # the "AS#### Name" string apply_ipinfo already parses) plus
-                    # RDAP for an org name and an abuse contact. Only when IPinfo
-                    # gave nothing — key-holders incur no extra lookups.
-                    abuse = None
-                    if not (info or {}).get("org"):
-                        info = dict(info or {})
-                        cy = await asn_cymru(ip, ns)
-                        rd = await rdap_ip(client, ip)
-                        if rd:
-                            abuse = rd.get("abuse")
-                        org = synth_asn_org(cy, rd)
-                        if org:
-                            info["org"] = org
-                            if cy.get("country"):
-                                info.setdefault("country", cy["country"])
-                return ip, ports_data, info, abuse
+                    # IPinfo's free tier often omits org/asn — fill it keylessly.
+                    # A no-op when IPinfo named an owner.
+                    info = await fill_ip_owner(client, ip, info, ns)
+                return ip, ports_data, info
             results = await _gather_with_progress(
                 (enrich_ip(ip) for ip in unique_ips),
                 f"enriching {len(unique_ips)} unique IPs ({', '.join(layers)})", use_prog)
-            for ip, ports_data, info, abuse in results:
+            for ip, ports_data, info in results:
                 for h in ip_to_hosts[ip]:
                     apply_ports(h, ports_data, ports_src)
                     apply_ipinfo(h, info, ip)
-                    if abuse and not h.abuse:
-                        h.abuse = abuse
+
+            # ---- RDAP abuse contacts (who to notify about a host) ----
+            # Its own pass, not part of the owner fallback above: IPinfo and
+            # Cymru never carry an abuse contact, so tying the lookup to "IPinfo
+            # had no org" left the report's contact list empty on most runs.
+            contacts, ab = await abuse_contacts(client, unique_ips, RateLimiter(per_second=2.0))
+            for ip, contact in contacts.items():
+                for h in ip_to_hosts[ip]:
+                    h.ip_abuse[ip] = contact
+                    h.abuse = h.abuse or contact
+            if ab["lookups"]:
+                log(f"[+] abuse contacts: {len(set(contacts.values()))} found via RDAP "
+                    f"({ab['lookups']} netblock lookup(s))")
+            if ab["failed"] or ab["skipped"]:
+                log(f"[!] abuse contacts: {ab['failed']} RDAP lookup(s) failed, "
+                    f"{ab['skipped']} IP(s) not looked up — unknown, not contactless")
 
         # ---- Phase 4: active probe / port scan / favicon ----
         certs = []
@@ -794,7 +794,7 @@ async def run(domains, args, keys) -> list:
                                      and (h.subdomain == d or h.subdomain.endswith("." + d))
                                      for ip in h.ips}
             n_hist_ips = await enrich_ip_history(client, vt_intel, ipinfo_token,
-                                                 cf_nets, live_by_domain)
+                                                 cf_nets, live_by_domain, resolver_ns=ns)
             if n_hist_ips:
                 n_origin = sum(1 for v in vt_intel.values()
                                for r in (v.get("ip_history") or [])

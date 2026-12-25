@@ -363,7 +363,7 @@ def _recon(argv=None, emit_dossier: bool = False) -> None:
                     help="dork search backend: google (Custom Search JSON API — closed to new "
                          "customers), brave (Brave Search API — easiest free signup), vertex "
                          "(Vertex AI Search / Discovery Engine), ddg (keyless DuckDuckGo Lite — "
-                         "best-effort HTML scraping, fragile and rate-limited). 'auto' picks the "
+                         "best-effort HTML scraping, often blocked by a CAPTCHA). 'auto' picks the "
                          "first configured, preferring google for existing key-holders, and falls "
                          "back to the keyless ddg backend when no search key is configured")
     ap.add_argument("--google-cse-key", help="Google Custom Search API key (else env/config)")

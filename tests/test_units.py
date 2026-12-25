@@ -235,6 +235,112 @@ async def test_rdap_ip_returns_empty_on_non_200():
     assert await enrich.rdap_ip(client, "203.0.113.5") == {}
 
 
+_CYMRU_45 = {
+    ("20.10.79.45.origin.asn.cymru.com", "TXT"): "63949 | 45.79.0.0/19 | US | arin | 2015-01-01",
+    ("AS63949.asn.cymru.com", "TXT"): "63949 | US | arin | 2014-01-01 | AKAMAI-LINODE-AP, SG",
+}
+
+
+def _stub_cymru(monkeypatch, answers=_CYMRU_45):
+    fake = _FakeDNSResolver({k: [_FakeTXTRecord(v)] for k, v in answers.items()})
+    monkeypatch.setattr(sources, "get_resolver", lambda ns: fake)
+
+
+class _NoHTTP:
+    async def get(self, *a, **k):
+        raise AssertionError("no HTTP lookup expected")
+
+
+async def test_asn_cymru_parses_live_captured_answers(monkeypatch):
+    # Verbatim answers from the real zone (captured 2026-12-25).
+    _stub_cymru(monkeypatch, {
+        ("8.8.8.8.origin.asn.cymru.com", "TXT"): "15169 | 8.8.8.0/24 | US | arin | 2023-12-28",
+        ("AS15169.asn.cymru.com", "TXT"):
+            "15169 | US | arin | 2000-03-30 | GOOGLE - Google LLC, US"})
+    out = await enrich.asn_cymru("8.8.8.8", None)
+    assert (out["asn"], out["org"], out["country"]) == ("AS15169", "GOOGLE - Google LLC, US", "US")
+
+
+async def test_fill_ip_owner_only_asks_for_what_is_missing(monkeypatch):
+    def boom(ns):
+        raise AssertionError("no DNS lookup expected")
+    monkeypatch.setattr(sources, "get_resolver", boom)
+    # IPinfo already named an owner, in either payload shape: no lookups at all.
+    for info in ({"org": "AS1 Acme"}, {"asn": {"asn": "AS1", "name": "Acme"}}):
+        assert await enrich.fill_ip_owner(_NoHTTP(), "45.79.10.20", info, None) == info
+    # A private address has no public owner to look up.
+    assert await enrich.fill_ip_owner(_NoHTTP(), "10.0.0.5", {}, None) == {}
+    # Cymru has a full answer, so RDAP (HTTP) is never asked; rDNS is kept.
+    _stub_cymru(monkeypatch)
+    out = await enrich.fill_ip_owner(_NoHTTP(), "45.79.10.20", {"hostname": "x.example"}, None)
+    assert out == {"hostname": "x.example", "org": "AS63949 AKAMAI-LINODE-AP, SG", "country": "US"}
+
+
+async def test_origin_mail_and_vt_lookups_share_the_keyless_fallback(monkeypatch):
+    """These three paths called IPinfo directly, so a missing org stayed blank
+    even though the README said Cymru/RDAP filled it."""
+    from lrecon import vt as _vt
+    _stub_cymru(monkeypatch)
+
+    async def fake_get(url, timeout=None):
+        assert "ipinfo.io" in url
+        return _FakeResp(200, {})
+    client = type("C", (), {"get": staticmethod(fake_get)})()
+    want = ("AS63949", "AKAMAI-LINODE-AP, SG")
+
+    nets = [ipaddress.ip_network(c) for c in CF_FALLBACK]
+    hosts = {"target.example": Host("target.example", ips=["104.16.5.5"]),
+             "dev.target.example": Host("dev.target.example", ips=["45.79.10.20"])}
+    res = await intel.cloudflare_origin_analysis(
+        client, None, ["target.example"], hosts, {}, nets, active=False, resolver_ns=None)
+    cand = res["candidates"]["45.79.10.20"]
+    assert (cand["asn"], cand["org"]) == want
+
+    monkeypatch.setattr(intel, "get_resolver",
+                        lambda ns: _FakeDNSResolver({("mx.target.example", "A"): ["45.79.10.20"]}))
+    mx = (await intel.mail_infra_lookup(
+        client, [{"host": "mx.target.example", "priority": 1}], None, None))[0]
+    assert (mx["asn"], mx["org"]) == want
+
+    hist = {"target.example": {"ip_history": [{"ip": "45.79.10.20"}]}}
+    await _vt.enrich_ip_history(client, hist, None, nets, {})
+    row = hist["target.example"]["ip_history"][0]
+    assert (row["asn"], row["org"]) == want
+
+
+def _rdap_block(start, end, email):
+    ents = [{"roles": ["abuse"], "vcardArray": ["vcard", [["email", {}, "text", email]]]}] if email else []
+    return _FakeResp(200, {"name": "NET", "startAddress": start, "endAddress": end, "entities": ents})
+
+
+async def test_abuse_contacts_asks_once_per_netblock():
+    client = _FakeEnumClient({
+        "/ip/45.79.": _rdap_block("45.79.0.0", "45.79.255.255", "abuse@a.example"),
+        "/ip/8.8.": _rdap_block("8.8.8.0", "8.8.8.255", None)})
+    out, stats = await enrich.abuse_contacts(
+        client, ["45.79.10.20", "45.79.200.1", "8.8.8.8", "10.0.0.1"], enrich.RateLimiter(1000))
+    assert out == {"45.79.10.20": "abuse@a.example", "45.79.200.1": "abuse@a.example"}
+    assert len(client.calls) == 2                       # two netblocks; private IP never sent
+    assert stats == {"lookups": 2, "failed": 0, "skipped": 0}
+
+
+async def test_abuse_contacts_reports_failures_and_gives_up_when_rdap_is_down():
+    client = _FakeEnumClient({})                        # every lookup 404s
+    ips = [f"45.79.{i}.1" for i in range(9)]
+    out, stats = await enrich.abuse_contacts(client, ips, enrich.RateLimiter(1000))
+    assert out == {} and len(client.calls) == enrich._ABUSE_MAX_FAILURES
+    assert stats == {"lookups": 5, "failed": 5, "skipped": 4}
+
+
+def test_host_abuse_contacts_pairs_each_contact_with_its_own_network():
+    h = Host("a.target.example", ips=["45.79.10.20", "8.8.8.8"], abuse="abuse@a.example",
+             ip_asn={"45.79.10.20": "AS1", "8.8.8.8": "AS2"},
+             ip_org={"45.79.10.20": "Net A", "8.8.8.8": "Net B"},
+             ip_abuse={"45.79.10.20": "abuse@a.example", "8.8.8.8": "abuse@b.example"})
+    assert report.host_abuse_contacts([h]) == {"abuse@a.example": {"AS1 Net A"},
+                                               "abuse@b.example": {"AS2 Net B"}}
+
+
 async def test_enrich_ipinfo_includes_token_param_when_configured():
     async def fake_get(url, timeout=None):
         assert url == "https://ipinfo.io/8.8.8.8/json?token=abc123"
@@ -3246,6 +3352,7 @@ async def test_mail_infra_lookup_resolves_ip_and_classifies_provider(monkeypatch
 
 async def test_mail_infra_lookup_dedupes_shared_mx_host(monkeypatch):
     answers = {("mx.example.com", "A"): ["1.2.3.4"]}
+    monkeypatch.setattr(sources, "get_resolver", lambda ns: _FakeDNSResolver({}))
     monkeypatch.setattr(intel, "get_resolver", lambda ns: _FakeDNSResolver(answers))
 
     async def fake_get(url, timeout=None):
@@ -3829,6 +3936,52 @@ async def test_ddg_dork_scopes_tags_and_posts_site_query():
     assert terminal is False
 
 
+# Trimmed from the page DuckDuckGo Lite actually served on 2026-12-25.
+_DDG_CAPTCHA = """<html><head><title>DuckDuckGo</title></head><body>
+<form id="challenge-form" action="//duckduckgo.com/anomaly.js?sv=lite&cc=sre" method="POST">
+<div class="anomaly-modal__description">Unfortunately, bots use DuckDuckGo too.
+Please complete the following challenge.</div></form></body></html>"""
+
+
+async def _ddg_run(monkeypatch, status, body):
+    lines, calls = [], []
+    monkeypatch.setattr(dorking, "log", lines.append)
+
+    async def fake_post(url, **kw):
+        calls.append(url)
+        return _FakeRespText(status, body)
+    client = type("C", (), {"post": staticmethod(fake_post)})()
+    out, terminal = await dorking.ddg_dork(client, "target.example", enrich.RateLimiter(1000))
+    return out, terminal, "\n".join(lines), len(calls)
+
+
+async def test_ddg_captcha_is_a_failure_whatever_status_it_arrives_with(monkeypatch):
+    """A challenge page on a 200 used to parse as zero hits — a clean result."""
+    for status in (200, 202):
+        out, terminal, logged, n = await _ddg_run(monkeypatch, status, _DDG_CAPTCHA)
+        assert out == [] and terminal is True and n == 1     # stops at the first one
+        assert "blocked" in logged and "NOT fully searched" in logged
+
+
+async def test_ddg_tells_no_results_apart_from_an_unrecognised_page(monkeypatch):
+    _o, terminal, logged, _n = await _ddg_run(monkeypatch, 200, "<p>No results.</p>")
+    assert terminal is False and logged == ""
+    _o, terminal, logged, _n = await _ddg_run(monkeypatch, 200, "<p>redesigned page</p>")
+    assert terminal is False and "unknown, not clean" in logged
+    _o, terminal, logged, _n = await _ddg_run(monkeypatch, 500, "")
+    assert terminal is False and "HTTP 500" in logged
+
+
+def test_parse_ddg_response_handles_single_quotes_and_entities():
+    html = ("<a rel='nofollow' href='https://target.example/a?x=1&amp;y=2'>x</a>"
+            '<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ftarget.example%2Fb%2520c&amp;rut=z">y</a>'
+            '<a href="https://notduckduckgo.com/z">z</a>')
+    assert [h["link"] for h in dorking._parse_ddg_response(html)] == [
+        "https://target.example/a?x=1&y=2",
+        "https://target.example/b%20c",                      # decoded once, not twice
+        "https://notduckduckgo.com/z"]
+
+
 async def test_ddg_dork_rate_limit_is_terminal():
     for code in (202, 429, 403):
         async def fake_post(url, data=None, headers=None, timeout=None, follow_redirects=None):
@@ -4195,7 +4348,8 @@ def test_summarize_entry_points_low_cvss_nvd_cve_ranks_low():
     assert eps[0]["severity"] == "low"
 
 
-async def test_cloudflare_origin_detects_unproxied_leak():
+async def test_cloudflare_origin_detects_unproxied_leak(monkeypatch):
+    monkeypatch.setattr(sources, "get_resolver", lambda ns: _FakeDNSResolver({}))
     nets = [ipaddress.ip_network(c) for c in CF_FALLBACK]
     hosts = {
         "target.example":     Host("target.example", ips=["104.16.5.5"]),        # CF edge

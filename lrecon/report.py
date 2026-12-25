@@ -1337,15 +1337,20 @@ def host_abuse_contacts(hosts) -> dict:
     """Map each distinct RDAP abuse email to the ASN/Org label(s) it covers.
 
     Abuse contacts are per-netblock, so many hosts share one — collapse to a
-    small "who to notify" note instead of repeating it on every table row.
+    small "who to notify" note instead of repeating it on every table row. A
+    multi-homed host contributes each IP's contact against that IP's own
+    network, never one network's contact against another's name.
     """
     out: dict[str, set] = {}
     for h in hosts:
         if getattr(h, "wildcard", False):
             continue
-        email = getattr(h, "abuse", None)
-        if email:
-            out.setdefault(email, set()).add(host_asn_orgs(h))
+        per_ip = getattr(h, "ip_abuse", None) or {}
+        for ip, email in per_ip.items():
+            label = " ".join(x for x in (h.ip_asn.get(ip), (h.ip_org.get(ip) or "")[:24]) if x)
+            out.setdefault(email, set()).add(label or ip)
+        if not per_ip and getattr(h, "abuse", None):
+            out.setdefault(h.abuse, set()).add(host_asn_orgs(h))
     return out
 
 

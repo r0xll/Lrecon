@@ -1,6 +1,7 @@
 from __future__ import annotations
 import re
-from urllib.parse import parse_qs, unquote, urlparse
+from html import unescape
+from urllib.parse import parse_qs, urlparse
 from .common import *
 
 # --------------------------------------------------------------------------- #
@@ -8,9 +9,8 @@ from .common import *
 # directory listings, .git/backup leaks, etc. via `site:` dorks. The keyed
 # backends are official, ToS-compliant search APIs — deliberately NOT raw HTML
 # scraping. The one exception is `ddg`, a keyless DuckDuckGo-Lite fallback added
-# so a zero-key run can still dork; its narrow justification (a static endpoint
-# with no anti-automation to defeat, unlike the LinkedIn scrape ruled out in
-# people.py) and its best-effort caveats are documented at its definition below.
+# so a zero-key run can still try; DuckDuckGo often answers it with a CAPTCHA,
+# which lrecon reports and never tries to get past (see its definition below).
 #
 # Four interchangeable backends, auto-selected from whichever credentials are
 # configured (override with --dork-provider):
@@ -264,19 +264,27 @@ async def vertex_dork(client, domain: str, creds: dict, limiter) -> tuple:
 
 
 # --------------------------------------------------------------------------- #
-# DuckDuckGo Lite — the one keyless fallback, so a zero-key run still dorks.
+# DuckDuckGo Lite — the one keyless fallback, so a zero-key run can still try.
 #
 # This is HTML scraping of lite.duckduckgo.com (the no-JS interface), which the
-# keyed API backends above were deliberately built to avoid. The distinction
-# that makes it acceptable here — and keeps it consistent with ruling out the
-# LinkedIn scrape in people.py — is narrow: that ruling was about *defeating
-# anti-automation measures* (login walls, JS challenges) on a platform whose
-# terms forbid it. DDG Lite is a plain static-HTML endpoint with no such measure
-# to defeat. It is still best-effort and unofficial: the markup can change
-# without notice and DDG rate-limits aggressively, so it is registered LAST
-# (keyed providers always win) and documented as fragile in --dork-provider.
+# keyed API backends above were deliberately built to avoid. DDG does police it:
+# automated-looking traffic gets an image CAPTCHA ("bots use DuckDuckGo too"),
+# from cloud/VPN addresses often on the very first request. The line drawn is
+# the same one that rules out the LinkedIn scrape in people.py — lrecon never
+# tries to defeat that check. A challenge ends the backend for the run and is
+# logged as blocked, never reported as "no results". Registered LAST, so keyed
+# providers always win.
 # --------------------------------------------------------------------------- #
-_DDG_HREF = re.compile(r'<a\b[^>]*\bhref="([^"]+)"', re.IGNORECASE)
+_DDG_HREF = re.compile(r"""<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+# Markers of the CAPTCHA page. Checked whatever the status: it normally arrives
+# as a 202, but a 200 carrying it would otherwise parse as zero hits.
+_DDG_CHALLENGE = ("anomaly-modal", "anomaly.js", 'id="challenge-form"')
+_DDG_NO_RESULTS = ("no results", "no more results")
+
+
+def _ddg_blocked(html: str) -> bool:
+    low = (html or "").lower()
+    return any(m in low for m in _DDG_CHALLENGE)
 
 
 def _ddg_unwrap(href: str) -> str | None:
@@ -284,9 +292,10 @@ def _ddg_unwrap(href: str) -> str | None:
     link (nav, ads marked `/y.js`, in-page anchors). Result links on Lite are
     either direct `https://…` or wrapped as `//duckduckgo.com/l/?uddg=<enc>`."""
     if href.startswith("//duckduckgo.com/l/") or href.startswith("/l/"):
+        # parse_qs already percent-decodes; decoding again would corrupt a
+        # result URL that itself contains an escaped character.
         q = parse_qs(urlparse("https:" + href if href.startswith("//") else href).query)
-        target = (q.get("uddg") or [None])[0]
-        return unquote(target) if target else None
+        return (q.get("uddg") or [None])[0]
     if href.startswith(("http://", "https://")):
         return href
     return None
@@ -294,12 +303,13 @@ def _ddg_unwrap(href: str) -> str | None:
 
 def _parse_ddg_response(html: str) -> list:
     out, seen = [], set()
-    for href in _DDG_HREF.findall(html or ""):
-        link = _ddg_unwrap(href)
+    for dq, sq in _DDG_HREF.findall(html or ""):
+        link = _ddg_unwrap(unescape(dq or sq))
         if not link:
             continue
         host = (urlparse(link).hostname or "").lower()
-        if not host or host.endswith("duckduckgo.com") or link in seen:
+        if (not host or host == "duckduckgo.com" or host.endswith(".duckduckgo.com")
+                or link in seen):
             continue
         seen.add(link)
         out.append({"title": "", "link": link, "snippet": ""})
@@ -308,19 +318,26 @@ def _parse_ddg_response(html: str) -> list:
 
 async def ddg_dork(client, domain: str, limiter) -> tuple:
     """Keyless dork via DuckDuckGo Lite. Returns (hits, terminal) — same contract
-    as the keyed backends. A 202/429 is DDG's rate-limit/bot challenge, which will
-    recur for every remaining domain, so it is terminal."""
+    as the keyed backends. A CAPTCHA or rate limit will recur for every remaining
+    domain, so it is terminal."""
     async def search_one(query):
         r = await client.post("https://lite.duckduckgo.com/lite/",
                               data={"q": f"site:{domain} {query}"},
                               headers={"Content-Type": "application/x-www-form-urlencoded"},
                               timeout=25, follow_redirects=True)
-        if r.status_code == 200:
-            return _scoped(_parse_ddg_response(r.text), domain), False
-        if r.status_code in (202, 403, 429):
-            log("[!] ddg dork: rate-limited / bot challenge — stopping")
+        if r.status_code in (202, 403, 429) or _ddg_blocked(r.text):
+            log(f"[!] ddg dork: DuckDuckGo blocked the search (HTTP {r.status_code}, bot "
+                f"check or rate limit) — stopping. {domain} was NOT fully searched; an "
+                f"empty result here is not a clean one")
             return [], True
-        return [], False
+        if r.status_code != 200:
+            log(f"[!] ddg dork {domain}: HTTP {r.status_code} — query not answered")
+            return [], False
+        found = _parse_ddg_response(r.text)
+        if not found and not any(m in r.text.lower() for m in _DDG_NO_RESULTS):
+            log(f"[!] ddg dork {domain}: page had no recognisable results — DuckDuckGo's "
+                f"markup may have changed; treat as unknown, not clean")
+        return _scoped(found, domain), False
     return await _run_templates(domain, limiter, search_one)
 
 

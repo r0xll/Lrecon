@@ -171,8 +171,8 @@ def synth_asn_org(cy: dict, rd: dict | None) -> str | None:
 
 async def rdap_ip(client, ip) -> dict:
     """Keyless IP RDAP (via the rdap.org bootstrap redirector to the authoritative
-    RIR): `{net_name, org, abuse}` of whatever is present, else {}. Standards-
-    based; adds an abuse contact IPinfo/Cymru don't carry."""
+    RIR): `{net_name, org, abuse, start, end}` of whatever is present, else {}.
+    Standards-based; adds an abuse contact IPinfo/Cymru don't carry."""
     async def _fetch():
         try:
             r = await client.get(f"https://rdap.org/ip/{ip}", timeout=20,
@@ -192,7 +192,9 @@ async def rdap_ip(client, ip) -> dict:
                     return item[3]
             return None
 
-        out = {"net_name": data.get("name"), "org": None, "abuse": None}
+        # start/end let abuse_contacts() reuse one answer for the whole netblock.
+        out = {"net_name": data.get("name"), "org": None, "abuse": None,
+               "start": data.get("startAddress"), "end": data.get("endAddress")}
 
         def _walk(entities):
             for e in entities or []:
@@ -209,6 +211,86 @@ async def rdap_ip(client, ip) -> dict:
         out["org"] = out["org"] or out["net_name"]
         return {k: v for k, v in out.items() if v}
     return await cached("rdap_ip", ip, _fetch)
+
+
+async def fill_ip_owner(client, ip, info: dict | None, resolver_ns) -> dict:
+    """`info` (an IPinfo payload) with a missing ASN/org filled in keylessly.
+
+    The one place the IPinfo -> Team Cymru -> RDAP order lives, so in-scope
+    hosts, Cloudflare origin candidates, MX hosts and VirusTotal's historical
+    IPs all get the same answer. Costs nothing when IPinfo already named an
+    owner; RDAP is only asked when Cymru has no name either."""
+    info = dict(info or {})
+    asn_obj = info.get("asn")
+    if info.get("org") or (isinstance(asn_obj, dict) and asn_obj.get("asn")):
+        return info
+    try:
+        if not ipaddress.ip_address(ip).is_global:
+            return info                     # private/reserved: no public owner to find
+    except ValueError:
+        return info
+    cy = await asn_cymru(ip, resolver_ns)
+    rd = {} if cy.get("org") else await rdap_ip(client, ip)
+    org = synth_asn_org(cy, rd)
+    if org:
+        info["org"] = org
+    if cy.get("country") and not info.get("country"):
+        info["country"] = cy["country"]
+    return info
+
+
+_ABUSE_MAX_FAILURES = 5     # consecutive failures before RDAP is treated as down
+
+
+async def abuse_contacts(client, ips, limiter, cap: int = 100) -> tuple:
+    """RDAP abuse contacts for `ips`: `({ip: email}, stats)`.
+
+    One lookup per *netblock*, not per IP: each answer carries the range it
+    covers, and later IPs inside it reuse the answer (a customer reassignment
+    inside a provider's block may therefore show the provider's contact, which
+    is still a valid place to report to). Sequential on purpose —
+    concurrent lookups would all miss before the first range came back, and
+    rdap.org is a shared free service. `stats` is `{lookups, failed, skipped}`,
+    where skipped IPs were never asked about (over `cap`, or RDAP stopped
+    answering) and so are unknown, not contactless."""
+    out, stats = {}, {"lookups": 0, "failed": 0, "skipped": 0}
+    addrs = []
+    for ip in dict.fromkeys(ips):
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if a.is_global:
+            addrs.append(a)
+    addrs.sort(key=lambda a: (a.version, int(a)))
+    blocks, streak = [], 0                                  # [(first, last, email)]
+    for a in addrs:
+        hit = next((b for b in blocks if b[0].version == a.version
+                    and b[0] <= a <= b[1]), None)
+        if hit is None:
+            if stats["lookups"] >= cap or streak >= _ABUSE_MAX_FAILURES:
+                stats["skipped"] += 1
+                continue
+            stats["lookups"] += 1
+            await limiter.wait()
+            rd = await rdap_ip(client, str(a))
+            if not rd:
+                stats["failed"] += 1
+                streak += 1
+                continue
+            streak = 0
+            try:
+                first, last = (ipaddress.ip_address(rd["start"]),
+                               ipaddress.ip_address(rd["end"]))
+            except (KeyError, ValueError):
+                first = last = a
+            if first.version != a.version or not first <= a <= last:
+                first = last = a
+            hit = (first, last, rd.get("abuse"))
+            blocks.append(hit)
+        if hit[2]:
+            out[str(a)] = hit[2]
+    return out, stats
 
 
 def apply_ipinfo(h: Host, data: dict, ip: str | None = None) -> None:

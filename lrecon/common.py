@@ -430,7 +430,8 @@ class Host:
     ip_asn: dict = field(default_factory=dict)   # {ip: "ASxxxxx"} — asn above is first-IP-wins (paired with org); this map is the per-IP truth
     ip_org: dict = field(default_factory=dict)   # {ip: "Org Name"} — parallel to ip_asn
     ip_country: dict = field(default_factory=dict)  # {ip: "US"} — parallel to ip_asn/ip_org
-    abuse: str | None = None                         # RDAP abuse contact for the hosting netblock (keyless)
+    abuse: str | None = None                         # RDAP abuse contact for the hosting netblock (first IP with one)
+    ip_abuse: dict = field(default_factory=dict)     # {ip: "abuse@..."} — parallel to ip_asn/ip_org
     rdns: str | None = None
     # First IP wins, so a host whose addresses span regions shows only one of
     # them. Kept for existing consumers; ip_country above is the honest view.
