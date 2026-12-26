@@ -114,10 +114,10 @@ def split_targets(tokens: list, ip_cap: int, exclude=None) -> tuple:
                 ips.append(str(net.network_address))
             continue
         added = skipped = 0
-        for ip in net.hosts():
-            if exclude and exclude.ip(ip):
-                skipped += 1
-                continue
+        for ip, n_excluded in (exclude or Exclusions()).usable(net):
+            skipped += n_excluded
+            if ip is None:
+                break
             if added >= ip_cap:
                 log(f"[!] {label}: expands to {net.num_addresses} addresses — capped at "
                     f"{ip_cap} (raise with --ip-cap)")

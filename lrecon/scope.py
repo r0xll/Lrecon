@@ -145,6 +145,33 @@ class Exclusions:
             return None
         return next((rule for net, rule in self._nets if a in net), None)
 
+    def usable(self, net):
+        """`net`'s host addresses, yielded as (address, excluded addresses skipped
+        just before it), ending with (None, skipped) if any trail the last one.
+
+        Jumps over an excluded block in one step rather than testing each address
+        in it, so a wide range that is mostly excluded (::/0) stays cheap."""
+        first, last = int(net.network_address), int(net.broadcast_address)
+        if net.version == 4 and net.prefixlen < 31:
+            first, last = first + 1, last - 1           # network and broadcast address
+        elif net.version == 6 and net.prefixlen < 127:
+            first += 1                                  # subnet-router anycast
+        make = type(net.network_address)
+        cur, skipped = first, 0
+        while cur <= last:
+            addr = make(cur)
+            seen = _as_ip(addr)                         # unwraps IPv4-mapped IPv6
+            ends = [int(n.broadcast_address) for n, _rule in self._nets if seen in n]
+            if ends:
+                end = min(max(ends) + (cur - int(seen)), last)
+                skipped += end - cur + 1
+                cur = end + 1
+                continue
+            yield addr, skipped
+            cur, skipped = cur + 1, 0
+        if skipped:
+            yield None, skipped
+
     def target(self, target: str) -> str | None:
         """The rule excluding a name or an address literal, without any lookup."""
         return self.ip(target) or self.name(target)

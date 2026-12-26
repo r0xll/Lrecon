@@ -221,8 +221,13 @@ async def fill_ip_owner(client, ip, info: dict | None, resolver_ns) -> dict:
     IPs all get the same answer. Costs nothing when IPinfo already named an
     owner; RDAP is only asked when Cymru has no name either."""
     info = dict(info or {})
+    if info.get("org"):
+        return info
+    # Paid IPinfo plans can put the owner in a nested object instead. Rewrite it
+    # as the "AS#### Name" string, the only form apply_ipinfo and others read.
     asn_obj = info.get("asn")
-    if info.get("org") or (isinstance(asn_obj, dict) and asn_obj.get("asn")):
+    if isinstance(asn_obj, dict) and asn_obj.get("asn") and asn_obj.get("name"):
+        info["org"] = f"{asn_obj['asn']} {asn_obj['name']}"
         return info
     try:
         if not ipaddress.ip_address(ip).is_global:

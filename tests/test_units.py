@@ -268,9 +268,13 @@ async def test_fill_ip_owner_only_asks_for_what_is_missing(monkeypatch):
     def boom(ns):
         raise AssertionError("no DNS lookup expected")
     monkeypatch.setattr(sources, "get_resolver", boom)
-    # IPinfo already named an owner, in either payload shape: no lookups at all.
+    # IPinfo already named an owner, in either payload shape: no lookups at all,
+    # and the nested shape reaches the host just like the plain one.
     for info in ({"org": "AS1 Acme"}, {"asn": {"asn": "AS1", "name": "Acme"}}):
-        assert await enrich.fill_ip_owner(_NoHTTP(), "45.79.10.20", info, None) == info
+        out = await enrich.fill_ip_owner(_NoHTTP(), "45.79.10.20", info, None)
+        h = Host("a.target.example")
+        enrich.apply_ipinfo(h, out, "45.79.10.20")
+        assert h.ip_asn == {"45.79.10.20": "AS1"} and h.ip_org == {"45.79.10.20": "Acme"}
     # A private address has no public owner to look up.
     assert await enrich.fill_ip_owner(_NoHTTP(), "10.0.0.5", {}, None) == {}
     # Cymru has a full answer, so RDAP (HTTP) is never asked; rDNS is kept.
@@ -8223,6 +8227,26 @@ def test_split_targets_leaves_out_exclusions_before_the_cap():
     domains, ips = cli.split_targets(
         ["target.example", "mail.target.example", "192.0.2.0/29", "192.0.2.2"], 2, e)
     assert domains == ["target.example"] and ips == ["192.0.2.4", "192.0.2.5"]
+
+
+def test_split_targets_skips_huge_excluded_ranges_without_walking_them():
+    assert cli.split_targets(["::/0"], 4, Exclusions(["::/0"])) == ([], [])
+    assert cli.split_targets(["10.0.0.0/8"], 2, Exclusions(["10.0.0.0/9"]))[1] == \
+        ["10.128.0.0", "10.128.0.1"]
+    assert cli.split_targets(["::ffff:0:0/96"], 4, Exclusions(["0.0.0.0/0"])) == ([], [])
+
+
+def test_usable_matches_a_plain_walk():
+    """The block-skipping walk must agree with testing every address in turn."""
+    e = Exclusions(["192.0.2.0/30", "192.0.2.9-14", "192.0.2.12-20", "192.0.2.255", "2001:db8::4/126"])
+    for cidr in ("192.0.2.0/24", "192.0.2.0/29", "192.0.2.8/31", "192.0.2.1/32",
+                 "2001:db8::/120", "2001:db8::4/127"):
+        net = ipaddress.ip_network(cidr)
+        every = list(net.hosts())
+        got = list(e.usable(net))
+        assert [a for a, _n in got if a] == [a for a in every if not e.ip(a)], cidr
+        assert sum(n for _a, n in got) == sum(1 for a in every if e.ip(a)), cidr
+        assert [a for a, _n in Exclusions().usable(net)] == every, cidr
 
 
 def _fake_getaddrinfo(table):
