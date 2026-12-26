@@ -8270,7 +8270,10 @@ _OFF_LIMITS = {"mail.target.example", "deep.mail.target.example", "vpn.target.ex
                "ns1.target.example", "mx.target.example", "new.mail.target.example"}
 
 
-def _run_cli(monkeypatch, tmp_path, *extra):
+_ACTIVE_FLAGS = ("--active-ports", "--ports", "22", "--api-scan", "--verify-emails")
+
+
+def _run_cli(monkeypatch, tmp_path, *extra, flags=_ACTIVE_FLAGS):
     """Drive the real CLI end to end on a fake network, recording every contact."""
     from lrecon import cache as _c, core
     seen = {"http": [], "tcp": [], "dns": [], "axfr": []}
@@ -8309,6 +8312,12 @@ def _run_cli(monkeypatch, tmp_path, *extra):
         seen["http"].append(host)
         if host == "redir.target.example":
             return httpx.Response(302, headers={"location": "https://vpn.target.example/"})
+        if request.url.path == "/.well-known/openid-configuration":
+            if host in ("app.target.example", "vpn.target.example"):
+                return httpx.Response(200, json={"issuer": "https://acme.okta.com"})
+            return httpx.Response(404)
+        if request.url.path == "/.well-known/security.txt" and host == "target.example":
+            return httpx.Response(200, text="Contact: mailto:security@target.example\n")
         if host in _NET:
             return httpx.Response(200, text='<a href="https://new.mail.target.example/">x</a>')
         return httpx.Response(404)
@@ -8337,8 +8346,8 @@ def _run_cli(monkeypatch, tmp_path, *extra):
     monkeypatch.setattr(enrich.RateLimiter, "wait", lambda self: asyncio.sleep(0))
     out = tmp_path / "out"
     try:
-        cli._recon(["target.example", "203.0.113.4/31", "--no-pd", "--no-progress", "--active-ports",
-                    "--ports", "22", "--api-scan", "--verify-emails", "-o", str(out / "r"), *extra])
+        cli._recon(["target.example", "203.0.113.4/31", "--no-pd", "--no-progress", *flags,
+                    "-o", str(out / "r"), *extra])
     finally:
         _c.configure(enabled=False)
     files = {p.suffixes[-1] if len(p.suffixes) < 2 else "".join(p.suffixes): p.read_text()
@@ -8379,6 +8388,24 @@ def test_same_run_without_exclusions_does_contact_them(monkeypatch, tmp_path):
     assert "203.0.113.5" in seen["tcp"] and "mx.target.example" in seen["tcp"]
     assert "203.0.113.53" in seen["axfr"] and "new.mail.target.example" in seen["dns"]
     assert "Excluded from testing" not in files[".md"] + files[".html"]
+
+
+def test_run_reports_oidc_and_security_txt(monkeypatch, tmp_path):
+    """Both ran after the HTTP client was closed, and the error was swallowed, so
+    no real run ever reported either. The unit tests couldn't see it: they pass
+    in their own client."""
+    _seen, files = _run_cli(monkeypatch, tmp_path, "--exclude", "203.0.113.0/24")
+    doc = json.loads(files[".json"])
+    assert [(a["host"], a["idp"]) for a in doc["auth_surface"]] == [("app.target.example", "Okta")]
+    assert [t["host"] for t in doc["security_txt"]] == ["target.example"]
+    assert "security@target.example" in files[".md"] and "security@target.example" in files[".html"]
+
+
+def test_passive_only_never_fetches_discovery_documents(monkeypatch, tmp_path):
+    for fn in ("auth_surface", "security_txt"):
+        monkeypatch.setattr(core, fn, lambda *a: pytest.fail("target contacted"))
+    seen, _files = _run_cli(monkeypatch, tmp_path, flags=("--passive-only",))
+    assert not set(_NET) & set(seen["http"]) and not set(_NET) & set(seen["tcp"])
 
 
 def test_cli_stops_on_a_bad_exclusion_or_when_nothing_is_left(monkeypatch, tmp_path, capsys):

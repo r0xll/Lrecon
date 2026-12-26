@@ -236,6 +236,8 @@ def _print_dry_run(args) -> None:
     if not args.passive_only:
         plan += [("DNS resolution + wildcard filter", "active — queries the target's authoritative NS"),
                  ("HTTP probe (80/443) + tech/WAF/headers", "active — HTTP GET to each live host"),
+                 ("OIDC/SSO discovery + security.txt",
+                  "active — up to 3 HTTP GETs to each live host"),
                  ("Email posture (SPF/DKIM/DMARC/MTA-STS/DANE)", "active — DNS queries for the domain"),
                  ("DNS records + mail infrastructure", "active — DNS queries for the domain")]
     if args.vt:

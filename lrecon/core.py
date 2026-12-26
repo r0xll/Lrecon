@@ -1333,34 +1333,48 @@ async def run(domains, args, keys) -> list:
             elif not backends.have("nuclei"):
                 log("[!] --nuclei set but nuclei binary not on PATH — skipping")
 
+        # ---- Passive auth-surface mapping (OIDC/SSO discovery) ----
+        # One HTTPS GET of each live host's public OIDC discovery document —
+        # standards-defined metadata only, no login/credential probing. Touches
+        # target-owned hosts (same as the HTTP probe), so it's gated on
+        # not-passive-only and uses probe_client (self-signed certs common on
+        # auth endpoints). Feeds both entry_points and the dossier.
+        #
+        # Must stay inside the `async with` above: it used to sit after it, where
+        # every request failed on a closed client and was swallowed, so both
+        # checks reported "nothing found" on every run.
+        auth_surfaces = []
+        security_txts = []
+        if not args.passive_only:
+            live = [h for h in hosts.values() if h.http_status and not h.wildcard]
+            live.sort(key=lambda h: h.subdomain)
+            # Bounded, or a large scope queues past httpx's pool timeout and the
+            # overflow is lost the same silent way.
+            disc_sem = asyncio.Semaphore(args.concurrency)
+
+            async def discover(fn, h):
+                async with disc_sem:
+                    return await fn(probe_client, h.subdomain)
+
+            auth_surfaces = [a for a in await _gather_with_progress(
+                (discover(auth_surface, h) for h in live), "auth surface", use_prog) if a]
+            if auth_surfaces:
+                idps = ", ".join(sorted({a.get("idp") or "unknown" for a in auth_surfaces}))
+                log(f"[+] auth-surface: {len(auth_surfaces)} host(s) expose OIDC/SSO "
+                    f"discovery ({idps})")
+
+            # security.txt (RFC 9116) on the same live hosts — a file published
+            # deliberately, so this is discovery. It names the disclosure channel a
+            # report should go to, and its Policy/Canonical URLs often point at
+            # hosts nothing else surfaced.
+            security_txts = [t for t in await _gather_with_progress(
+                (discover(security_txt, h) for h in live), "security.txt", use_prog) if t]
+            if security_txts:
+                n_expired = sum(1 for t in security_txts if t.get("expired"))
+                log(f"[+] security.txt: {len(security_txts)} host(s) publish one"
+                    + (f", {n_expired} expired" if n_expired else ""))
+
     host_list = sorted(hosts.values(), key=lambda h: h.subdomain)
-
-    # ---- Passive auth-surface mapping (OIDC/SSO discovery) ----
-    # One HTTPS GET of each live host's public OIDC discovery document —
-    # standards-defined metadata only, no login/credential probing. Touches
-    # target-owned hosts (same as the HTTP probe), so it's gated on
-    # not-passive-only and uses probe_client (self-signed certs common on
-    # auth endpoints). Feeds both entry_points and the dossier.
-    auth_surfaces = []
-    security_txts = []
-    if not args.passive_only:
-        live = [h for h in host_list if h.http_status and not h.wildcard]
-        results = await asyncio.gather(*[auth_surface(probe_client, h.subdomain) for h in live])
-        auth_surfaces = [a for a in results if a]
-        if auth_surfaces:
-            idps = ", ".join(sorted({a.get("idp") or "unknown" for a in auth_surfaces}))
-            log(f"[+] auth-surface: {len(auth_surfaces)} host(s) expose OIDC/SSO discovery ({idps})")
-
-        # security.txt (RFC 9116) on the same live hosts — a file published
-        # deliberately, so this is discovery. It names the disclosure channel a
-        # report should go to, and its Policy/Canonical URLs often point at
-        # hosts nothing else surfaced.
-        st = await asyncio.gather(*[security_txt(probe_client, h.subdomain) for h in live])
-        security_txts = [s for s in st if s]
-        if security_txts:
-            n_expired = sum(1 for s in security_txts if s.get("expired"))
-            log(f"[+] security.txt: {len(security_txts)} host(s) publish one"
-                + (f", {n_expired} expired" if n_expired else ""))
 
     # ---- Entry-point summary (red-team signal: what to chase first) ----
     entry_points = summarize_entry_points(host_list, cf, buckets, breach, github_findings,
