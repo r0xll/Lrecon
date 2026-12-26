@@ -3,7 +3,7 @@ import asyncio, html, ipaddress, json, re
 import httpx
 from .common import *
 from .sources import cname_target_status, get_resolver, resolve_full
-from .enrich import enrich_ipinfo
+from .enrich import enrich_ipinfo, fill_ip_owner
 from .tlsinfo import cert_matches_scope, fetch_cert, in_scope_cert_names
 
 # --------------------------------------------------------------------------- #
@@ -33,7 +33,7 @@ from .common import in_cf
 
 
 async def cloudflare_origin_analysis(client, probe_client, domains, hosts, keys, cf_nets,
-                                     active, resolver_ns) -> dict:
+                                     active, resolver_ns, exclude=None) -> dict:
     """
     Passive candidate collection + optional active confirmation.
     Candidate sources (passive / no target touch):
@@ -41,8 +41,8 @@ async def cloudflare_origin_analysis(client, probe_client, domains, hosts, keys,
       * SPF ip4:/ip6: literals and MX host IPs on the apex
       * Shodan cert search: ssl.cert.subject.CN:"domain" -> non-CF IPs
     Confirmation (active, touches candidate IP): spoofed Host header.
-    Every candidate is also enriched with ASN/org (IPinfo, if a token is
-    configured) so the report shows who actually hosts the leaked origin.
+    Every candidate is also enriched with ASN/org (IPinfo, else Team Cymru/RDAP)
+    so the report shows who actually hosts the leaked origin.
 
     `client` (cert-verified) is used for the Shodan API lookup; `probe_client`
     (unverified) is used to touch candidate origin IPs directly, since those
@@ -88,6 +88,8 @@ async def cloudflare_origin_analysis(client, probe_client, domains, hosts, keys,
             try:
                 for rr in await res.resolve(d, "MX"):
                     mx = str(rr.exchange).rstrip(".")
+                    if exclude and exclude.name(mx):
+                        continue
                     mxips, _cname, _nx = await resolve_full(mx, resolver_ns)
                     for ip in mxips:
                         if not in_cf(ip, cf_nets):
@@ -110,6 +112,12 @@ async def cloudflare_origin_analysis(client, probe_client, domains, hosts, keys,
                             cands[ip]["sources"].add(f"shodan-cert:{d}")
             except Exception:
                 pass
+
+    # Excluded addresses leave before confirmation contacts them, and stay out of
+    # the result too: the origin-IP file is written to be fed to nmap/nuclei.
+    if exclude:
+        for ip in [ip for ip in cands if exclude.ip(ip)]:
+            del cands[ip]
 
     # 4. active confirmation: the cert the candidate serves, then a spoofed Host
     # header. The cert is tried first because it is much stronger evidence — an
@@ -148,15 +156,16 @@ async def cloudflare_origin_analysis(client, probe_client, domains, hosts, keys,
                 except Exception:
                     continue
 
-    # 5. ASN/org enrichment for each candidate IP — reuses the same IPinfo
-    # enrichment path as in-scope hosts, so a client can immediately see
+    # 5. ASN/org enrichment for each candidate IP — the same IPinfo-then-keyless
+    # path as in-scope hosts, so a client can immediately see
     # who actually hosts a leaked origin (own datacenter vs. a cloud
     # provider vs. another org's shared infrastructure). IPinfo's /json
     # endpoint works keylessly, so this runs even without a token.
     ipinfo_token = keys.get("ipinfo")
     if cands:
         for ip in list(cands):
-            info = await enrich_ipinfo(client, ip, ipinfo_token)
+            info = await fill_ip_owner(
+                client, ip, await enrich_ipinfo(client, ip, ipinfo_token), resolver_ns)
             org = info.get("org")           # e.g. "AS15169 Google LLC"
             asn = org_name = None
             if org:
@@ -1005,7 +1014,7 @@ _XFR_UNREACHABLE_NAMES = ("Timeout", "TimeoutError", "ConnectionRefusedError",
                           "EOFError", "CancelledError", "gaierror")
 
 
-async def zone_transfer(domain: str, ns_names, resolver_ns) -> dict:
+async def zone_transfer(domain: str, ns_names, resolver_ns, exclude=None) -> dict:
     """Attempt AXFR against each of the domain's authoritative nameservers.
 
     Returns {attempted, transferred: {ns: record_count}, refused, records,
@@ -1024,6 +1033,8 @@ async def zone_transfer(domain: str, ns_names, resolver_ns) -> dict:
 
     for ns_name in ns_names:
         ns = str(ns_name).rstrip(".").lower()
+        if exclude and exclude.name(ns):
+            continue
         ips = []
         for rtype in ("A", "AAAA"):
             try:
@@ -1034,6 +1045,8 @@ async def zone_transfer(domain: str, ns_names, resolver_ns) -> dict:
                 break
         if not ips:
             out["errors"][ns] = "nameserver did not resolve"
+            continue
+        if exclude and any(exclude.ip(ip) for ip in ips):
             continue
         out["attempted"].append(ns)
         try:
@@ -1109,7 +1122,8 @@ def mx_banner_suggestion(mail_infra) -> str | None:
             f"via --active-ports) to fingerprint the mail-server version")
 
 
-async def mail_infra_lookup(client, mx_records: list, ipinfo_token: str | None, resolver_ns) -> list:
+async def mail_infra_lookup(client, mx_records: list, ipinfo_token: str | None, resolver_ns,
+                            exclude=None) -> list:
     out = []
     seen = set()
     for mx in mx_records:
@@ -1119,14 +1133,16 @@ async def mail_infra_lookup(client, mx_records: list, ipinfo_token: str | None, 
         seen.add(host)
         entry = {"host": host, "priority": mx["priority"], "ips": [],
                  "provider": _classify_mail_provider(host), "asn": None, "org": None, "country": None}
-        if _HAVE_DNS:
+        if _HAVE_DNS and not (exclude and exclude.name(host)):
             try:
                 res = get_resolver(resolver_ns)
                 entry["ips"] = sorted(str(r) for r in await res.resolve(host, "A"))
             except Exception:
                 pass
         if entry["ips"]:
-            info = await enrich_ipinfo(client, entry["ips"][0], ipinfo_token)
+            ip = entry["ips"][0]
+            info = await fill_ip_owner(
+                client, ip, await enrich_ipinfo(client, ip, ipinfo_token), resolver_ns)
             org = info.get("org")           # e.g. "AS15169 Google LLC"
             if org:
                 parts = org.split(" ", 1)

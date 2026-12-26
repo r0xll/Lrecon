@@ -3,6 +3,7 @@ import asyncio
 import re
 from urllib.parse import urljoin
 import httpx
+from .scope import ExcludedTarget
 from .common import *
 from .secrets import scan_text
 from .techfp import fingerprint
@@ -69,8 +70,13 @@ async def probe_web_ports(client, host: Host) -> None:
 async def http_probe(client, host: Host) -> None:
     for scheme in ("https", "http"):
         try:
-            r = await client.get(f"{scheme}://{host.subdomain}",
-                                timeout=10, follow_redirects=True)
+            url = f"{scheme}://{host.subdomain}"
+            try:
+                r = await client.get(url, timeout=10, follow_redirects=True)
+            except ExcludedTarget:
+                # It redirects to an excluded host. This one is still in scope and
+                # live, so record its own answer without following.
+                r = await client.get(url, timeout=10, follow_redirects=False)
             host.http_status = r.status_code
             host.scheme = scheme
             host.server = r.headers.get("server")

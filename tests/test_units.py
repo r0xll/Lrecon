@@ -2,14 +2,17 @@
 import argparse
 import asyncio
 import base64
+import collections
 import csv
 import ipaddress
 import json
 import re
+import socket
 import sys
 import tempfile
 from pathlib import Path
 
+import httpx
 import pytest
 
 import lrecon
@@ -233,6 +236,116 @@ async def test_rdap_ip_falls_back_to_net_name_and_drops_empties():
 async def test_rdap_ip_returns_empty_on_non_200():
     client = _FakeEnumClient({"rdap.org/ip/": _FakeResp(404, None)})
     assert await enrich.rdap_ip(client, "203.0.113.5") == {}
+
+
+_CYMRU_45 = {
+    ("20.10.79.45.origin.asn.cymru.com", "TXT"): "63949 | 45.79.0.0/19 | US | arin | 2015-01-01",
+    ("AS63949.asn.cymru.com", "TXT"): "63949 | US | arin | 2014-01-01 | AKAMAI-LINODE-AP, SG",
+}
+
+
+def _stub_cymru(monkeypatch, answers=_CYMRU_45):
+    fake = _FakeDNSResolver({k: [_FakeTXTRecord(v)] for k, v in answers.items()})
+    monkeypatch.setattr(sources, "get_resolver", lambda ns: fake)
+
+
+class _NoHTTP:
+    async def get(self, *a, **k):
+        raise AssertionError("no HTTP lookup expected")
+
+
+async def test_asn_cymru_parses_live_captured_answers(monkeypatch):
+    # Verbatim answers from the real zone (captured 2026-12-25).
+    _stub_cymru(monkeypatch, {
+        ("8.8.8.8.origin.asn.cymru.com", "TXT"): "15169 | 8.8.8.0/24 | US | arin | 2023-12-28",
+        ("AS15169.asn.cymru.com", "TXT"):
+            "15169 | US | arin | 2000-03-30 | GOOGLE - Google LLC, US"})
+    out = await enrich.asn_cymru("8.8.8.8", None)
+    assert (out["asn"], out["org"], out["country"]) == ("AS15169", "GOOGLE - Google LLC, US", "US")
+
+
+async def test_fill_ip_owner_only_asks_for_what_is_missing(monkeypatch):
+    def boom(ns):
+        raise AssertionError("no DNS lookup expected")
+    monkeypatch.setattr(sources, "get_resolver", boom)
+    # IPinfo already named an owner, in either payload shape: no lookups at all,
+    # and the nested shape reaches the host just like the plain one.
+    for info in ({"org": "AS1 Acme"}, {"asn": {"asn": "AS1", "name": "Acme"}}):
+        out = await enrich.fill_ip_owner(_NoHTTP(), "45.79.10.20", info, None)
+        h = Host("a.target.example")
+        enrich.apply_ipinfo(h, out, "45.79.10.20")
+        assert h.ip_asn == {"45.79.10.20": "AS1"} and h.ip_org == {"45.79.10.20": "Acme"}
+    # A private address has no public owner to look up.
+    assert await enrich.fill_ip_owner(_NoHTTP(), "10.0.0.5", {}, None) == {}
+    # Cymru has a full answer, so RDAP (HTTP) is never asked; rDNS is kept.
+    _stub_cymru(monkeypatch)
+    out = await enrich.fill_ip_owner(_NoHTTP(), "45.79.10.20", {"hostname": "x.example"}, None)
+    assert out == {"hostname": "x.example", "org": "AS63949 AKAMAI-LINODE-AP, SG", "country": "US"}
+
+
+async def test_origin_mail_and_vt_lookups_share_the_keyless_fallback(monkeypatch):
+    """These three paths called IPinfo directly, so a missing org stayed blank
+    even though the README said Cymru/RDAP filled it."""
+    from lrecon import vt as _vt
+    _stub_cymru(monkeypatch)
+
+    async def fake_get(url, timeout=None):
+        assert "ipinfo.io" in url
+        return _FakeResp(200, {})
+    client = type("C", (), {"get": staticmethod(fake_get)})()
+    want = ("AS63949", "AKAMAI-LINODE-AP, SG")
+
+    nets = [ipaddress.ip_network(c) for c in CF_FALLBACK]
+    hosts = {"target.example": Host("target.example", ips=["104.16.5.5"]),
+             "dev.target.example": Host("dev.target.example", ips=["45.79.10.20"])}
+    res = await intel.cloudflare_origin_analysis(
+        client, None, ["target.example"], hosts, {}, nets, active=False, resolver_ns=None)
+    cand = res["candidates"]["45.79.10.20"]
+    assert (cand["asn"], cand["org"]) == want
+
+    monkeypatch.setattr(intel, "get_resolver",
+                        lambda ns: _FakeDNSResolver({("mx.target.example", "A"): ["45.79.10.20"]}))
+    mx = (await intel.mail_infra_lookup(
+        client, [{"host": "mx.target.example", "priority": 1}], None, None))[0]
+    assert (mx["asn"], mx["org"]) == want
+
+    hist = {"target.example": {"ip_history": [{"ip": "45.79.10.20"}]}}
+    await _vt.enrich_ip_history(client, hist, None, nets, {})
+    row = hist["target.example"]["ip_history"][0]
+    assert (row["asn"], row["org"]) == want
+
+
+def _rdap_block(start, end, email):
+    ents = [{"roles": ["abuse"], "vcardArray": ["vcard", [["email", {}, "text", email]]]}] if email else []
+    return _FakeResp(200, {"name": "NET", "startAddress": start, "endAddress": end, "entities": ents})
+
+
+async def test_abuse_contacts_asks_once_per_netblock():
+    client = _FakeEnumClient({
+        "/ip/45.79.": _rdap_block("45.79.0.0", "45.79.255.255", "abuse@a.example"),
+        "/ip/8.8.": _rdap_block("8.8.8.0", "8.8.8.255", None)})
+    out, stats = await enrich.abuse_contacts(
+        client, ["45.79.10.20", "45.79.200.1", "8.8.8.8", "10.0.0.1"], enrich.RateLimiter(1000))
+    assert out == {"45.79.10.20": "abuse@a.example", "45.79.200.1": "abuse@a.example"}
+    assert len(client.calls) == 2                       # two netblocks; private IP never sent
+    assert stats == {"lookups": 2, "failed": 0, "skipped": 0}
+
+
+async def test_abuse_contacts_reports_failures_and_gives_up_when_rdap_is_down():
+    client = _FakeEnumClient({})                        # every lookup 404s
+    ips = [f"45.79.{i}.1" for i in range(9)]
+    out, stats = await enrich.abuse_contacts(client, ips, enrich.RateLimiter(1000))
+    assert out == {} and len(client.calls) == enrich._ABUSE_MAX_FAILURES
+    assert stats == {"lookups": 5, "failed": 5, "skipped": 4}
+
+
+def test_host_abuse_contacts_pairs_each_contact_with_its_own_network():
+    h = Host("a.target.example", ips=["45.79.10.20", "8.8.8.8"], abuse="abuse@a.example",
+             ip_asn={"45.79.10.20": "AS1", "8.8.8.8": "AS2"},
+             ip_org={"45.79.10.20": "Net A", "8.8.8.8": "Net B"},
+             ip_abuse={"45.79.10.20": "abuse@a.example", "8.8.8.8": "abuse@b.example"})
+    assert report.host_abuse_contacts([h]) == {"abuse@a.example": {"AS1 Net A"},
+                                               "abuse@b.example": {"AS2 Net B"}}
 
 
 async def test_enrich_ipinfo_includes_token_param_when_configured():
@@ -3246,6 +3359,7 @@ async def test_mail_infra_lookup_resolves_ip_and_classifies_provider(monkeypatch
 
 async def test_mail_infra_lookup_dedupes_shared_mx_host(monkeypatch):
     answers = {("mx.example.com", "A"): ["1.2.3.4"]}
+    monkeypatch.setattr(sources, "get_resolver", lambda ns: _FakeDNSResolver({}))
     monkeypatch.setattr(intel, "get_resolver", lambda ns: _FakeDNSResolver(answers))
 
     async def fake_get(url, timeout=None):
@@ -3829,6 +3943,52 @@ async def test_ddg_dork_scopes_tags_and_posts_site_query():
     assert terminal is False
 
 
+# Trimmed from the page DuckDuckGo Lite actually served on 2026-12-25.
+_DDG_CAPTCHA = """<html><head><title>DuckDuckGo</title></head><body>
+<form id="challenge-form" action="//duckduckgo.com/anomaly.js?sv=lite&cc=sre" method="POST">
+<div class="anomaly-modal__description">Unfortunately, bots use DuckDuckGo too.
+Please complete the following challenge.</div></form></body></html>"""
+
+
+async def _ddg_run(monkeypatch, status, body):
+    lines, calls = [], []
+    monkeypatch.setattr(dorking, "log", lines.append)
+
+    async def fake_post(url, **kw):
+        calls.append(url)
+        return _FakeRespText(status, body)
+    client = type("C", (), {"post": staticmethod(fake_post)})()
+    out, terminal = await dorking.ddg_dork(client, "target.example", enrich.RateLimiter(1000))
+    return out, terminal, "\n".join(lines), len(calls)
+
+
+async def test_ddg_captcha_is_a_failure_whatever_status_it_arrives_with(monkeypatch):
+    """A challenge page on a 200 used to parse as zero hits — a clean result."""
+    for status in (200, 202):
+        out, terminal, logged, n = await _ddg_run(monkeypatch, status, _DDG_CAPTCHA)
+        assert out == [] and terminal is True and n == 1     # stops at the first one
+        assert "blocked" in logged and "NOT fully searched" in logged
+
+
+async def test_ddg_tells_no_results_apart_from_an_unrecognised_page(monkeypatch):
+    _o, terminal, logged, _n = await _ddg_run(monkeypatch, 200, "<p>No results.</p>")
+    assert terminal is False and logged == ""
+    _o, terminal, logged, _n = await _ddg_run(monkeypatch, 200, "<p>redesigned page</p>")
+    assert terminal is False and "unknown, not clean" in logged
+    _o, terminal, logged, _n = await _ddg_run(monkeypatch, 500, "")
+    assert terminal is False and "HTTP 500" in logged
+
+
+def test_parse_ddg_response_handles_single_quotes_and_entities():
+    html = ("<a rel='nofollow' href='https://target.example/a?x=1&amp;y=2'>x</a>"
+            '<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ftarget.example%2Fb%2520c&amp;rut=z">y</a>'
+            '<a href="https://notduckduckgo.com/z">z</a>')
+    assert [h["link"] for h in dorking._parse_ddg_response(html)] == [
+        "https://target.example/a?x=1&y=2",
+        "https://target.example/b%20c",                      # decoded once, not twice
+        "https://notduckduckgo.com/z"]
+
+
 async def test_ddg_dork_rate_limit_is_terminal():
     for code in (202, 429, 403):
         async def fake_post(url, data=None, headers=None, timeout=None, follow_redirects=None):
@@ -4195,7 +4355,8 @@ def test_summarize_entry_points_low_cvss_nvd_cve_ranks_low():
     assert eps[0]["severity"] == "low"
 
 
-async def test_cloudflare_origin_detects_unproxied_leak():
+async def test_cloudflare_origin_detects_unproxied_leak(monkeypatch):
+    monkeypatch.setattr(sources, "get_resolver", lambda ns: _FakeDNSResolver({}))
     nets = [ipaddress.ip_network(c) for c in CF_FALLBACK]
     hosts = {
         "target.example":     Host("target.example", ips=["104.16.5.5"]),        # CF edge
@@ -8012,3 +8173,303 @@ def test_email_subject_collapses_root_fallback_but_keeps_own_records():
     # Subdomain with its own DKIM / MTA-STS -> its own key.
     assert es({**fallback, "domain": "m.acme.example", "dkim": True}) == "m.acme.example"
     assert es({**fallback, "domain": "m.acme.example", "mta_sts": "v=STSv1; id=x"}) == "m.acme.example"
+
+
+# --------------------------------------------------------------------------- #
+# --exclude: hosts and networks that must never be touched
+# --------------------------------------------------------------------------- #
+from lrecon import scope
+from lrecon.scope import Exclusions, ExcludedTarget
+
+
+def test_exclusions_match_names_and_addresses():
+    e = Exclusions(["mail.target.example", "*.dev.target.example", "203.0.113.0/24",
+                    "192.0.2.10-20", "2001:db8::/32", "https://old.target.example/"])
+    hit = ["mail.target.example", "x.mail.target.example", "MAIL.target.example.",
+           "a.dev.target.example", "old.target.example"]
+    miss = ["target.example", "xmail.target.example", "dev.target.example"]
+    assert all(e.name(n) for n in hit) and not any(e.name(n) for n in miss)
+    assert all(e.ip(i) for i in ("203.0.113.9", "192.0.2.10", "192.0.2.20", "2001:db8::1",
+                                 "::ffff:203.0.113.9"))
+    assert not any(e.ip(i) for i in ("203.0.114.1", "192.0.2.21", "2001:db9::1"))
+    assert not Exclusions() and Exclusions().host(Host("a.example", ips=["1.1.1.1"])) is None
+
+
+def test_exclusions_reject_anything_not_understood():
+    """A typo that is silently ignored means scanning a host without permission."""
+    for bad in ("203.0.113.0/33", "203.0.113.300", "mail", "", "*", "https://a.example/admin",
+                "a.example/admin", "a.example:8443", "203.0.113.9-5"):
+        with pytest.raises(ValueError):
+            Exclusions([bad])
+
+
+def test_load_exclusions_merges_flags_and_file(tmp_path):
+    f = tmp_path / "x.txt"
+    f.write_text("# do not touch\nmail.target.example  # prod\n\n203.0.113.0/24, 192.0.2.1\n")
+    e = scope.load_exclusions(["a.example,b.example", "c.example"], str(f))
+    assert e.rules == ["a.example", "b.example", "c.example", "mail.target.example",
+                       "203.0.113.0/24", "192.0.2.1"]
+    f.write_text("# nothing\n")
+    for values, path in (([""], None), (["a.example"], str(f))):     # looks set, excludes nothing
+        with pytest.raises(ValueError):
+            scope.load_exclusions(values, path)
+
+
+def test_exclusions_cover_a_host_by_any_address_or_cname():
+    e = Exclusions(["203.0.113.0/24", "legacy.vendor.example"])
+    assert "203.0.113.5" in e.host(Host("a.example", ips=["198.51.100.1", "203.0.113.5"]))
+    assert "CNAME" in e.host(Host("b.example", cname="legacy.vendor.example"))
+    assert e.host(Host("c.example", ips=["198.51.100.1"])) is None
+
+
+def test_split_targets_leaves_out_exclusions_before_the_cap():
+    e = Exclusions(["192.0.2.1-3", "mail.target.example"])
+    domains, ips = cli.split_targets(
+        ["target.example", "mail.target.example", "192.0.2.0/29", "192.0.2.2"], 2, e)
+    assert domains == ["target.example"] and ips == ["192.0.2.4", "192.0.2.5"]
+
+
+def test_split_targets_skips_huge_excluded_ranges_without_walking_them():
+    assert cli.split_targets(["::/0"], 4, Exclusions(["::/0"])) == ([], [])
+    assert cli.split_targets(["10.0.0.0/8"], 2, Exclusions(["10.0.0.0/9"]))[1] == \
+        ["10.128.0.0", "10.128.0.1"]
+    assert cli.split_targets(["::ffff:0:0/96"], 4, Exclusions(["0.0.0.0/0"])) == ([], [])
+
+
+def test_usable_matches_a_plain_walk():
+    """The block-skipping walk must agree with testing every address in turn."""
+    e = Exclusions(["192.0.2.0/30", "192.0.2.9-14", "192.0.2.12-20", "192.0.2.255", "2001:db8::4/126"])
+    for cidr in ("192.0.2.0/24", "192.0.2.0/29", "192.0.2.8/31", "192.0.2.1/32",
+                 "2001:db8::/120", "2001:db8::4/127"):
+        net = ipaddress.ip_network(cidr)
+        every = list(net.hosts())
+        got = list(e.usable(net))
+        assert [a for a, _n in got if a] == [a for a in every if not e.ip(a)], cidr
+        assert sum(n for _a, n in got) == sum(1 for a in every if e.ip(a)), cidr
+        assert [a for a, _n in Exclusions().usable(net)] == every, cidr
+
+
+def _fake_getaddrinfo(table):
+    def fake(host, port, *a, **k):
+        if host not in table:
+            raise socket.gaierror("unknown")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0)) for ip in table[host]]
+    return fake
+
+
+async def test_request_guard_checks_every_redirect_hop(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo({
+        "ok.example": ["198.51.100.1"], "alias.example": ["203.0.113.7"]}))
+    reached = []
+
+    def handler(request):
+        reached.append(request.url.host)
+        return httpx.Response(302, headers={"location": "https://alias.example/"})
+    e = Exclusions(["203.0.113.0/24"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                  event_hooks=e.request_guard(strict=True)) as c:
+        with pytest.raises(ExcludedTarget):
+            await c.get("https://ok.example/", follow_redirects=True)
+        with pytest.raises(ExcludedTarget):                 # can't be shown to be allowed
+            await c.get("https://unresolvable.example/")
+        # The in-scope host keeps its own answer; only the redirect is refused.
+        h = Host("ok.example", ips=["198.51.100.1"])
+        await active.http_probe(c, h)
+        assert h.http_status == 302 and h.final_url == "https://ok.example"
+    assert set(reached) == {"ok.example"}
+
+
+_NET = {
+    "target.example": ["198.51.100.1"], "www.target.example": ["198.51.100.1"],
+    "app.target.example": ["198.51.100.2"],
+    "mail.target.example": ["198.51.100.3"],        # excluded by name
+    "deep.mail.target.example": ["198.51.100.4"],   # ... and so is everything under it
+    "vpn.target.example": ["203.0.113.5"],          # excluded by address
+    "redir.target.example": ["198.51.100.6"],       # in scope, redirects to an excluded host
+    "ns1.target.example": ["203.0.113.53"],         # nameserver on an excluded address
+    "ns2.target.example": ["198.51.100.53"],
+    "mx.target.example": ["203.0.113.25"],          # MX on an excluded address
+}
+_OFF_LIMITS = {"mail.target.example", "deep.mail.target.example", "vpn.target.example",
+               "ns1.target.example", "mx.target.example", "new.mail.target.example"}
+
+
+_ACTIVE_FLAGS = ("--active-ports", "--ports", "22", "--api-scan", "--verify-emails")
+
+
+def _run_cli(monkeypatch, tmp_path, *extra, flags=_ACTIVE_FLAGS):
+    """Drive the real CLI end to end on a fake network, recording every contact."""
+    from lrecon import cache as _c, core
+    seen = {"http": [], "tcp": [], "dns": [], "axfr": []}
+
+    class Resolver:
+        async def resolve(self, name, rtype):
+            seen["dns"].append(name)
+            if rtype == "A" and name in _NET:
+                return list(_NET[name])
+            if name == "target.example" and rtype == "NS":
+                return ["ns1.target.example.", "ns2.target.example."]
+            if name == "target.example" and rtype == "MX":
+                return [_FakeMXRecord("mx.target.example", 10)]
+            if name == "target.example" and rtype == "TXT":
+                return [_FakeTXTRecord("v=spf1 ip4:203.0.113.77 -all")]
+            raise Exception("no answer")
+
+        async def resolve_address(self, ip):
+            raise Exception("no answer")
+    for mod in (sources, intel, people):
+        monkeypatch.setattr(mod, "get_resolver", lambda ns: Resolver())
+
+    async def resolve_full(name, ns):
+        seen["dns"].append(name)
+        return list(_NET.get(name, [])), None, name not in _NET
+    for mod in (core, intel):
+        monkeypatch.setattr(mod, "resolve_full", resolve_full)
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo(_NET))
+
+    async def passive(client, domains, keys, no_pd=False):
+        return ({n: {"ct"} for n in _NET if not n.startswith(("ns", "mx"))}, {"ct": 7}, {})
+    monkeypatch.setattr(core, "passive_enum", passive)
+
+    def handler(request):
+        host = request.url.host
+        seen["http"].append(host)
+        if host == "redir.target.example":
+            return httpx.Response(302, headers={"location": "https://vpn.target.example/"})
+        if request.url.path == "/.well-known/openid-configuration":
+            if host in ("app.target.example", "vpn.target.example"):
+                return httpx.Response(200, json={"issuer": "https://acme.okta.com"})
+            return httpx.Response(404)
+        if request.url.path == "/.well-known/security.txt" and host == "target.example":
+            return httpx.Response(200, text="Contact: mailto:security@target.example\n")
+        if host in _NET:
+            return httpx.Response(200, text='<a href="https://new.mail.target.example/">x</a>')
+        return httpx.Response(404)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(core.httpx, "AsyncClient",
+                        lambda **k: real(transport=httpx.MockTransport(handler), **k))
+
+    async def open_connection(host, port, **k):
+        seen["tcp"].append(host)
+        raise OSError("refused")
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+
+    async def xfr(ip, *a, **k):
+        seen["axfr"].append(ip)
+        raise OSError("refused")
+    monkeypatch.setattr(intel.dns.asyncquery, "inbound_xfr", xfr)
+
+    async def no_people(*a, **k):
+        return [Person(email="a@target.example", source={"t"})]
+    monkeypatch.setattr(core, "enumerate_people", no_people)
+    monkeypatch.setattr(core, "verify_keys", lambda *a, **k: asyncio.sleep(0))
+    monkeypatch.setattr(cli, "load_keys", lambda a: collections.defaultdict(
+        lambda: None, hunter="k"))
+    monkeypatch.setattr(state, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(_c, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(enrich.RateLimiter, "wait", lambda self: asyncio.sleep(0))
+    out = tmp_path / "out"
+    try:
+        cli._recon(["target.example", "203.0.113.4/31", "--no-pd", "--no-progress", *flags,
+                    "-o", str(out / "r"), *extra])
+    finally:
+        _c.configure(enabled=False)
+    files = {p.suffixes[-1] if len(p.suffixes) < 2 else "".join(p.suffixes): p.read_text()
+             for p in out.iterdir() if p.is_file()}
+    return seen, files
+
+
+def test_excluded_hosts_are_never_contacted_end_to_end(monkeypatch, tmp_path):
+    seen, files = _run_cli(monkeypatch, tmp_path,
+                           "--exclude", "mail.target.example", "--exclude", "203.0.113.0/24")
+    assert not _OFF_LIMITS & set(seen["http"])
+    assert not _OFF_LIMITS & set(seen["tcp"])
+    assert not [t for t in seen["tcp"] + seen["axfr"] if t.startswith("203.0.113.")]
+    # A name excluded by name isn't even looked up.
+    assert not [n for n in seen["dns"] if n.endswith("mail.target.example")]
+    # Everything else was still tested, including the host behind a refused redirect.
+    assert {"target.example", "app.target.example", "redir.target.example"} <= set(seen["http"])
+    assert "198.51.100.2" in seen["tcp"] and seen["axfr"] == ["198.51.100.53"]
+
+    doc = json.loads(files[".json"])
+    names = {h["subdomain"]: h for h in doc["hosts"]}
+    assert not _OFF_LIMITS & set(names)
+    assert names["redir.target.example"]["http_status"] == 302
+    assert doc["excluded"]["rules"] == ["mail.target.example", "203.0.113.0/24"]
+    assert {"mail.target.example", "deep.mail.target.example", "vpn.target.example"} \
+        <= set(doc["excluded"]["hosts"])
+    # Nothing off limits leaks into the files handed on to other tools.
+    for suffix, text in files.items():
+        if suffix in (".live.txt", ".targets.csv", ".handoff.sh", ".origin_ips.txt"):
+            assert not [n for n in _OFF_LIMITS if n in text] and "203.0.113." not in text, suffix
+    assert "Excluded from testing" in files[".md"] and "Excluded from testing" in files[".html"]
+
+
+def test_same_run_without_exclusions_does_contact_them(monkeypatch, tmp_path):
+    """Control for the test above: the fake network really does expose these."""
+    seen, files = _run_cli(monkeypatch, tmp_path)
+    assert {"mail.target.example", "vpn.target.example"} <= set(seen["http"])
+    assert "203.0.113.5" in seen["tcp"] and "mx.target.example" in seen["tcp"]
+    assert "203.0.113.53" in seen["axfr"] and "new.mail.target.example" in seen["dns"]
+    assert "Excluded from testing" not in files[".md"] + files[".html"]
+
+
+def test_run_reports_oidc_and_security_txt(monkeypatch, tmp_path):
+    """Both ran after the HTTP client was closed, and the error was swallowed, so
+    no real run ever reported either. The unit tests couldn't see it: they pass
+    in their own client."""
+    _seen, files = _run_cli(monkeypatch, tmp_path, "--exclude", "203.0.113.0/24")
+    doc = json.loads(files[".json"])
+    assert [(a["host"], a["idp"]) for a in doc["auth_surface"]] == [("app.target.example", "Okta")]
+    assert [t["host"] for t in doc["security_txt"]] == ["target.example"]
+    assert "security@target.example" in files[".md"] and "security@target.example" in files[".html"]
+
+
+def test_passive_only_never_fetches_discovery_documents(monkeypatch, tmp_path):
+    for fn in ("auth_surface", "security_txt"):
+        monkeypatch.setattr(core, fn, lambda *a: pytest.fail("target contacted"))
+    seen, _files = _run_cli(monkeypatch, tmp_path, flags=("--passive-only",))
+    assert not set(_NET) & set(seen["http"]) and not set(_NET) & set(seen["tcp"])
+
+
+def test_cli_stops_on_a_bad_exclusion_or_when_nothing_is_left(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "run", lambda *a: pytest.fail("scan must not start"))
+    for argv, msg in ((["target.example", "--exclude", "10.0.0.0/33"], "not a valid IP or CIDR"),
+                      (["target.example", "--exclude", "target.example"], "every target is excluded")):
+        with pytest.raises(SystemExit):
+            cli._recon(argv + ["-o", str(tmp_path / "r")])
+        assert msg in capsys.readouterr().err
+
+
+async def test_cf_origin_and_vt_history_drop_excluded_addresses(monkeypatch):
+    from lrecon import vt as _vt
+    e = Exclusions(["45.79.10.0/24"])
+    nets = [ipaddress.ip_network(c) for c in CF_FALLBACK]
+    hosts = {"target.example": Host("target.example", ips=["104.16.5.5"]),
+             "dev.target.example": Host("dev.target.example", ips=["45.79.10.20"])}
+    monkeypatch.setattr(intel, "get_resolver", lambda ns: _FakeDNSResolver({}))
+    res = await intel.cloudflare_origin_analysis(
+        _NoHTTP(), _NoHTTP(), ["target.example"], hosts, {}, nets, active=True,
+        resolver_ns=None, exclude=e)
+    assert res["detected"] and res["candidates"] == {}
+
+    hist = {"target.example": {"ip_history": [{"ip": "45.79.10.20"}]}}
+
+    async def owner(*a):
+        return {"org": "AS1 X"}
+    monkeypatch.setattr(_vt, "enrich_ipinfo", owner)
+    await _vt.enrich_ip_history(None, hist, None, nets, {"target.example": {"104.16.5.5"}}, exclude=e)
+    assert hist["target.example"]["ip_history"][0]["origin_candidate"] is False
+
+
+async def test_nuclei_does_not_follow_redirects_with_exclusions(monkeypatch):
+    cmds = []
+
+    async def fake_run(cmd, stdin, timeout=0):
+        cmds.append(cmd)
+        return ""
+    monkeypatch.setattr(backends, "have", lambda t: True)
+    monkeypatch.setattr(backends, "_run_nuclei", fake_run)
+    await backends.nuclei_scan(["https://a.example"])
+    await backends.nuclei_scan(["https://a.example"], follow_redirects=False)
+    assert "-disable-redirects" not in cmds[0] and "-disable-redirects" in cmds[1]
